@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE ozxmlscene>
+<ozml version="5.13">
+	<factory id="1" uuid="babfc7777f4711d7aaa7000393833f6a"><description>Text</description></factory>
+	<factory id="2" uuid="68fba2c1aa094655bf4b81587efec626"><description>Link</description></factory>
+	<factory id="4" uuid="deca4859b16011d7a12d0003936f6f92"><description>Filter</description></factory>
+	<factory id="5" uuid="712462a4323911d78f8400039389b702"><description>Shape</description></factory>
+	<scene>
+		<sceneSettings><width>1280</width><height>720</height><duration>180</duration><frameRate>60</frameRate><NTSC>0</NTSC></sceneSettings>
+		<layer name="Box" id="71">
+			<scenenode name="Donor Text" id="72" factoryID="1">
+				<baseFlags>16</baseFlags>
+				<parameter name="Object" id="2" flags="8589938704"><parameter name="Text" id="369"><text>Some text</text></parameter></parameter>
+				<filter name="Soft" id="73" factoryID="4" pluginName="Gaussian Blur" pluginUUID="E472D646-2C92-464E-98A1-91CF8F162AD8">
+					<baseFlags>16</baseFlags>
+					<parameter name="Amount" id="1" flags="12884901904" default="4" value="16"/>
+				</filter>
+			</scenenode>
+			<scenenode name="Rectangle" id="74" factoryID="5"><baseFlags>16</baseFlags></scenenode>
+			<baseFlags>16</baseFlags>
+			<behavior name="Attached Link" id="75" factoryID="2">
+				<dynamicChannelIDSet offsetChannelID="700" rangeMinChannelID="701" rangeMaxChannelID="702"/>
+				<baseFlags>16</baseFlags>
+				<parameter name="Source Object" id="201" flags="77309476880" default="0" value="74"/>
+				<parameter name="Offset" id="700" value="10"/>
+				<expressionChannels><offsetChannelRef>./700</offsetChannelRef></expressionChannels>
+			</behavior>
+		</layer>
+		<footage name="Media" id="76"><clip name="Example" id="77"><relativeURL>Media/example.mov</relativeURL><baseFlags>16</baseFlags></clip><baseFlags>16</baseFlags></footage>
+	</scene>
+</ozml>

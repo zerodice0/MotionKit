@@ -1,0 +1,61 @@
+<?xml version="1.0"?>
+<!DOCTYPE ozxmlscene>
+<ozml version='5.15'>
+	<!-- Keep this comment and the header. -->
+	<factory id="8" uuid="7d468273c013498e9806a0d7bc32fddf"><description>Projekt</description></factory>
+	<factory id="4" uuid="babfc7777f4711d7aaa7000393833f6a"><description>文字</description></factory>
+	<factory id="6" uuid="68fba2c1aa094655bf4b81587efec626"><description>Verknüpfung</description></factory>
+	<factory id="7" uuid="044beba5ad3211d7ac9b000393833f6a"><description>Style</description></factory>
+	<factory id="9" uuid="dd0036f96c9e4bfdadb82f71fbf5c9d8"><description>Rig Behavior</description></factory>
+	<scene>
+		<sceneSettings>
+			<width>1920</width><height>1080</height><duration>120</duration><frameRate>30</frameRate><NTSC>1</NTSC>
+			<backgroundColor red="0" green="0" blue="0" alpha="1" />
+		</sceneSettings>
+		<publishSettings><version>2</version><target object="31" channel="./1/200/202" name="Source Opacity" /></publishSettings>
+		<currentFrame>119119 30000 1 0</currentFrame>
+		<currentObject>31</currentObject>
+		<activeLayer>30</activeLayer>
+		<timeRange offset="0 1 1 0" duration="1001 250 1 0"/>
+		<playRange offset="0 1 1 0" duration="1001 250 1 0"/>
+		<scenenode name="Project" id="20" factoryID="8"><baseFlags>16</baseFlags></scenenode>
+		<layer name="Main" id="30">
+			<scenenode name="Title" id="31" factoryID="4">
+				<paragraphStyle id="33"><parameter name="Alignment" id="401" flags="8606777360" value="0"/></paragraphStyle>
+				<style name="White" id="32" factoryID="7">
+					<parameter name="Font" id="83" flags="12884906000"><font>Helvetica</font><defaultFont>Helvetica</defaultFont></parameter>
+					<parameter name="Size" id="3" flags="8606711824" default="48" value="48"/>
+				</style>
+				<style name="Small" id="34" factoryID="7"><parameter name="Size" id="3" flags="8606711824" default="48" value="16"/></style>
+				<styleRun style="32" offset="0" length="3"/>
+				<styleRun style="34" offset="3" length="1"/>
+				<timing in="0 1 1 0" out="119119 30000 1 0" offset="0 1 1 0"/>
+				<baseFlags>34078736</baseFlags>
+				<parameter name="속성" id="1" flags="8589938704">
+					<parameter name="혼합" id="200" flags="8589938704">
+						<parameter name="불투명도" id="202" flags="8606711824" default="1" value="0.75" />
+					</parameter>
+				</parameter>
+				<parameter name="Object" id="2" flags="8589938704">
+					<parameter name="Text" id="369" flags="8606777344"><text>A😀Z</text></parameter>
+					<parameter name="Paragraphs" id="354"><parameter name="Paragraph" id="33" flags="8589938832" /></parameter>
+				</parameter>
+			</scenenode>
+			<group name="Group" id="39">
+				<scenenode name="Title" id="40" factoryID="4"><baseFlags>16</baseFlags></scenenode>
+				<baseFlags>16</baseFlags>
+				<behavior name="Link" id="41" factoryID="6">
+					<baseFlags>16</baseFlags>
+					<parameter name="소스 대상체" id="201" flags="8606777360" default="0" value="31"/>
+				</behavior>
+				<behavior name="Rig Behavior" id="42" factoryID="9">
+					<baseFlags>16</baseFlags>
+					<parameter name="대상체" id="199" flags="8590000146" default="0" value="31"/>
+				</behavior>
+			</group>
+			<wall/>
+			<timing in="0 1 1 0" out="119119 30000 1 0" offset="0 1 1 0"/>
+			<baseFlags>16</baseFlags>
+		</layer>
+	</scene>
+</ozml>
