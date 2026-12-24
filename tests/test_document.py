@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import shutil
@@ -361,6 +362,45 @@ class HistoryTests(unittest.TestCase):
         with self.assertRaisesRegex(MotionError, 'Destination Media exists'):
             create(source / DONORS.name, target / 'another.moti')
         self.assertFalse((target / 'another.moti').exists())
+
+    def test_create_without_hard_links_never_overwrites_or_leaves_files(self):
+        source = self.root / 'source'
+        target = self.root / 'target'
+        (source / 'Media').mkdir(parents=True)
+        target.mkdir()
+        shutil.copyfile(DONORS, source / DONORS.name)
+        (source / 'Media/example.mov').write_bytes(b'media')
+        destination = target / 'new.moti'
+        real_replace = os.replace
+
+        def unsupported(*_):
+            raise OSError(errno.ENOTSUP, 'Operation not supported')
+
+        def taken(*_):
+            destination.write_bytes(b'theirs')
+            unsupported()
+
+        def blocked(name):
+            def replace(src, dst):
+                if Path(dst) == target / name:
+                    raise PermissionError('Blocked')
+                return real_replace(src, dst)
+            return patch('motionkit.history.os.replace', side_effect=replace)
+
+        with patch('motionkit.history.os.link', side_effect=taken), self.assertRaises(FileExistsError):
+            create(source / DONORS.name, destination)
+        self.assertEqual([p.name for p in target.iterdir()], ['new.moti'])
+        self.assertEqual(destination.read_bytes(), b'theirs')
+        destination.unlink()
+
+        with patch('motionkit.history.os.link', side_effect=unsupported):
+            for name in ('new.moti', 'Media'):
+                with self.subTest(blocked=name), blocked(name), self.assertRaises(PermissionError):
+                    create(source / DONORS.name, destination)
+                self.assertEqual(list(target.iterdir()), [])
+            create(source / DONORS.name, destination, [op('rename', node=71, name='Created')])
+        self.assertEqual(Document.load(destination).tree()[0]['name'], 'Created')
+        self.assertEqual((target / 'Media/example.mov').read_bytes(), b'media')
 
 
 if __name__ == '__main__':

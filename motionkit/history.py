@@ -116,6 +116,24 @@ def _atomic(path, data, mode=0o600):
         os.replace(temp, path)
 
 
+def _install_new(stage, destination):
+    """Move `stage` to `destination`, or raise FileExistsError when something is already there."""
+    try:
+        os.link(stage, destination)
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+    # exFAT has neither hard links nor exclusive rename, so claim the name before renaming over it.
+    os.close(os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    try:
+        os.replace(stage, destination)
+    except OSError:
+        with suppress(OSError):
+            os.unlink(destination)
+        raise
+
+
 def _digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -506,8 +524,9 @@ def _create(source, destination, ops):
         _atomic(stage, doc.to_bytes(), stat.S_IMODE(st.st_mode))
         if media and not shared_media:
             destination_media.mkdir()
+        staged = stage.stat()
         try:
-            os.link(stage, destination)
+            _install_new(stage, destination)
         except OSError:
             if media and not shared_media:
                 with suppress(OSError):
@@ -517,7 +536,7 @@ def _create(source, destination, ops):
             try:
                 os.replace(stage_media, destination_media)
             except OSError:
-                if os.path.samestat(stage.stat(), destination.stat()):
+                if os.path.samestat(staged, destination.stat()):
                     destination.unlink()
                 with suppress(OSError):
                     destination_media.rmdir()
