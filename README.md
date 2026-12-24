@@ -65,3 +65,7 @@ python3 -m motionkit render ~/Movies/title.motn movie.mov --destination "동영�
 ```bash
 make test
 ```
+
+## 라이선스
+
+[MIT](LICENSE)
