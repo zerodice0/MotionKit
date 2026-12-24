@@ -54,9 +54,9 @@ def run(args):
         case "params":
             document = Document.load(args.path)
             return document.params(args.node, args.param, args.depth)
-        case "edit": return workflow.edit(args.path, _json(args.ops), args.dry_run, args.save_first)
-        case "undo": return workflow.undo(args.path, args.save_first)
-        case "redo": return workflow.redo(args.path, args.save_first)
+        case "edit": return workflow.edit(args.path, _json(args.ops), args.dry_run, args.save_first, wait=True)
+        case "undo": return workflow.undo(args.path, args.save_first, wait=True)
+        case "redo": return workflow.redo(args.path, args.save_first, wait=True)
         case "history": return history.history(args.path)
         case "create": return workflow.create(args.source, args.destination, show=args.open)
         case "open": return app.open_document(args.path)

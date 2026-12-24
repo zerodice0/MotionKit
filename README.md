@@ -3,7 +3,7 @@
 Apple Motion 7을 명령과 MCP로 다루는 도구입니다. 설치된 Motion을 고치거나 다시 서명하지 않습니다.
 
 - **문서 편집**: `.motn`, `.moti`, `.moef`, `.motr` 파일(XML)을 직접 고칩니다. Motion이 꺼져 있어도 됩니다.
-- **화면 반영**: 고친 문서가 Motion에 열려 있으면 「저장 시점으로 복귀」로 다시 읽힙니다. 재생헤드 위치는 유지합니다.
+- **화면 반영**: 고친 문서가 Motion에 열려 있으면 「저장 시점으로 복귀」로 다시 읽힙니다. 재생헤드 위치는 유지합니다. MCP 서버에서는 편집이 파일 저장 직후 끝나고, Motion은 뒤에서 다시 읽습니다. 그동안 이어진 편집은 한 번에 모아 반영합니다.
 - **앱 제어**: 문서를 열고 저장하고 닫습니다. 메뉴 실행, 레이어 선택, 재생헤드 이동, 프레임·영상 렌더도 됩니다.
 
 ## SpliceKit과 다른 점
@@ -56,6 +56,8 @@ python3 -m motionkit render ~/Movies/title.motn movie.mov --destination "동영�
 
 ## 알아 둘 점
 
+- MCP로 편집하면 결과의 `live.pending`이 Motion에 아직 반영 중이라는 뜻입니다. Motion이 문서를 거부하거나 그사이 Motion에서 문서를 고쳤으면, 아직 반영되지 않은 편집을 파일에서 되돌리고 그 문서에 대한 다음 호출에서 오류로 알립니다. 편집을 마칠 때 `wait=true`를 주거나 `motion_screenshot` 같은 Motion 도구를 부르면 반영이 끝날 때까지 기다립니다. 명령줄의 `edit`, `undo`, `redo`는 항상 기다립니다.
+- `motion_find_donors`는 처음 한 번 설치된 템플릿을 모두 읽어 `~/Library/Caches/MotionKit`에 색인을 만듭니다. Motion이나 Final Cut Pro가 업데이트되면 다시 만듭니다.
 - 이전 버전에서 만든 문서를 Motion에서 저장하면 형식이 Motion 7용으로 바뀌어 이전 버전에서 열 수 없습니다. `save`는 `--upgrade`를 줄 때만 변환합니다. 파일을 직접 고치는 `edit`는 형식을 바꾸지 않습니다.
 - `render`는 Motion이 마지막으로 내보낸 폴더에 임시 이름으로 저장한 뒤 지정한 위치로 옮깁니다.
 - 자주 쓰는 명령은 Motion의 언어 파일로 찾으므로 언어 설정과 관계없이 동작합니다. 실제로 시험한 언어는 한국어뿐입니다.

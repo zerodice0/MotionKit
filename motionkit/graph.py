@@ -3,11 +3,12 @@
 import copy
 import re
 from collections import defaultdict
+from heapq import heappop, heappush
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from .params import integer
-from .xmlio import MotionError, insert, remove, xml_string
+from .xmlio import MotionError, insert, remove, touch, xml_string
 
 
 NODE_TAGS = frozenset('scenenode layer group footage clip audio audioTrack mask filter behavior'.split())
@@ -66,6 +67,23 @@ def _numeric(value):
     return isinstance(value, str) and value.isascii() and value.isdecimal()
 
 
+def _ref_flags(elem):
+    raw = elem.get('flags') or elem.findtext('flags')
+    return _numeric(raw) and int(raw) & (1 << 36)
+
+
+def _ref_candidate(elem, parent):
+    if elem.tag in _REF_ATTRIBUTES or elem.tag in _REF_TEXT:
+        return True
+    if elem.tag != 'parameter':
+        return False
+    name, ident = elem.get('name', '').casefold(), elem.get('id')
+    return (name in _PARAM_REFS or name in _REF_OR_SELECTOR or name == 'media' and ident == '104'
+            or parent is not None and parent.tag == 'behavior' and (name in {'widget', 'object'}
+                                                                    or ident in {'199', '200', '201'})
+            or _ref_flags(elem))
+
+
 def _parameter_ref(elem, parent, known, factories):
     value = elem.get('value')
     if not _numeric(value) or value == '0':
@@ -81,11 +99,22 @@ def _parameter_ref(elem, parent, known, factories):
         return True
     if name == 'media' and ident == '104':
         return True
-    raw = elem.get('flags') or elem.findtext('flags')
-    flags = int(raw) if _numeric(raw) else 0
     # FxPlug uses the high bit on some numeric controls as well as references.
-    return (name in _REF_OR_SELECTOR and (value in known or len(value) >= 4 and flags & (1 << 36))
-            or len(value) >= 4 and flags & (1 << 36) and value in known)
+    return (name in _REF_OR_SELECTOR and value in known
+            or len(value) >= 4 and _ref_flags(elem) and (name in _REF_OR_SELECTOR or value in known))
+
+
+def _references(parent, elem, known, factories):
+    for attr in _REF_ATTRIBUTES.get(elem.tag, ()):
+        value = elem.get(attr)
+        if _numeric(value) and value != '0':
+            yield parent, elem, attr, (value,)
+    if elem.tag in _REF_TEXT:
+        values = tuple(x for x in re.findall(r'\d+', elem.text or '') if x != '0')
+        if values:
+            yield parent, elem, None, values
+    elif elem.tag == 'parameter' and _parameter_ref(elem, parent, known, factories):
+        yield parent, elem, 'value', (elem.get('value'),)
 
 
 def references(root, known, factories):
@@ -93,16 +122,7 @@ def references(root, known, factories):
     while stack:
         parent, elem = stack.pop()
         stack.extend((elem, child) for child in reversed(elem))
-        for attr in _REF_ATTRIBUTES.get(elem.tag, ()):
-            value = elem.get(attr)
-            if _numeric(value) and value != '0':
-                yield parent, elem, attr, (value,)
-        if elem.tag in _REF_TEXT:
-            values = tuple(x for x in re.findall(r'\d+', elem.text or '') if x != '0')
-            if values:
-                yield parent, elem, None, values
-        elif elem.tag == 'parameter' and _parameter_ref(elem, parent, known, factories):
-            yield parent, elem, 'value', (elem.get('value'),)
+        yield from _references(parent, elem, known, factories)
 
 
 def media_urls(root):
@@ -137,11 +157,45 @@ class Graph:
         self.factory_uuids = {f.get('uuid', '').casefold(): f for f in self.factory_ids.values()}
         self.next_factory = max((int(i) for i in self.factory_ids if _numeric(i)), default=0) + 1
         self.next_id = 1
+        self._counts = {}
+        self._heap = []
+        self._heap_ids = set()
+        self._ref_elements = set()
         self._register(root, None)
 
+    @staticmethod
+    def _drop(index, key, elem):
+        matches = index[key]
+        matches.remove(elem)
+        if not matches:
+            del index[key]
+
+    def _count(self, value, delta):
+        if not _numeric(value):
+            return
+        ident = int(value)
+        count = self._counts.get(ident, 0) + delta
+        if count:
+            self._counts[ident] = count
+            if ident not in self._heap_ids:
+                heappush(self._heap, -ident)
+                self._heap_ids.add(ident)
+            self.next_id = max(self.next_id, ident + 1)
+        else:
+            del self._counts[ident]
+
+    def _finish(self):
+        while self._heap and -self._heap[0] not in self._counts:
+            self._heap_ids.remove(-heappop(self._heap))
+        self.next_id = 1 - self._heap[0] if self._heap else 1
+
     def _register(self, root, parent):
+        if parent is self.root and root.tag == 'factory':
+            ident = root.get('id')
+            self.factory_ids[ident] = self.factory_uuids[root.get('uuid', '').casefold()] = root
+            if _numeric(ident):
+                self.next_factory = max(self.next_factory, int(ident) + 1)
         stack = [(parent, root)]
-        largest = self.next_id - 1
         while stack:
             owner, elem = stack.pop()
             self.parents[elem] = owner
@@ -149,21 +203,35 @@ class Graph:
             if elem.tag in NODE_TAGS and ident is not None:
                 self.ids[ident].add(elem)
                 self.names[elem.get('name', '')].add(elem)
-            if elem.tag != 'factory' and _numeric(ident):
-                largest = max(largest, int(ident))
+            if elem.tag != 'factory':
+                self._count(ident, 1)
             if elem.tag == 'dynamicChannelIDSet':
                 for attr in _DYNAMIC_ATTRS:
-                    if _numeric(value := elem.get(attr)):
-                        largest = max(largest, int(value))
+                    self._count(elem.get(attr), 1)
+            if _ref_candidate(elem, owner):
+                self._ref_elements.add(elem)
             stack.extend((elem, child) for child in reversed(elem))
-        self.next_id = largest + 1
 
     def _unregister(self, root):
         for elem in root.iter():
-            self.parents.pop(elem, None)
-            if elem.tag in NODE_TAGS and (ident := elem.get('id')) is not None:
-                self.ids[ident].discard(elem)
-                self.names[elem.get('name', '')].discard(elem)
+            if elem not in self.parents:
+                continue
+            owner = self.parents.pop(elem)
+            ident = elem.get('id')
+            if elem.tag in NODE_TAGS and ident is not None:
+                self._drop(self.ids, ident, elem)
+                self._drop(self.names, elem.get('name', ''), elem)
+            if elem.tag != 'factory':
+                self._count(ident, -1)
+            elif owner is self.root:
+                del self.factory_ids[ident]
+                del self.factory_uuids[elem.get('uuid', '').casefold()]
+                if _numeric(ident) and int(ident) + 1 == self.next_factory:
+                    self.next_factory = max((int(i) for i in self.factory_ids if _numeric(i)), default=0) + 1
+            if elem.tag == 'dynamicChannelIDSet':
+                for attr in _DYNAMIC_ATTRS:
+                    self._count(elem.get(attr), -1)
+            self._ref_elements.discard(elem)
 
     def node_type(self, elem):
         factory = self.factory_ids.get(elem.get('factoryID'))
@@ -199,11 +267,17 @@ class Graph:
             raise MotionError(f'Ambiguous node {selector}: candidate IDs {", ".join(ids)}')
         return next(iter(matches))
 
+    def _rename_index(self, elem, name):
+        old = elem.get('name', '')
+        if old != name and elem.tag in NODE_TAGS and elem.get('id') is not None:
+            self._drop(self.names, old, elem)
+            self.names[name].add(elem)
+
     def rename(self, elem, name):
         xml_string(name, 'name')
-        self.names[elem.get('name', '')].discard(elem)
+        touch(elem)
+        self._rename_index(elem, name)
         elem.set('name', name)
-        self.names[name].add(elem)
 
     def _slot(self, parent, elem, index, excluding=None):
         if elem.tag not in _CONTAINERS.get(parent.tag, ()):
@@ -235,9 +309,8 @@ class Graph:
         new = self._slot(parent, elem, index, elem if old is parent else None)
         if old is parent and old[new] is elem:
             return
-        remove(old, elem)
-        insert(parent, new, elem)
-        self.parents[elem] = parent
+        remove(old, elem, moving=True)
+        insert(parent, new, elem, moving=True)
 
     def _new_id(self):
         if self.next_id >= 2**32 - 1:
@@ -255,22 +328,20 @@ class Graph:
         if factory is None:
             factory = copy.deepcopy(origin)
             _strip_layout(factory)
-            new = str(self.next_factory)
-            self.next_factory += 1
-            factory.set('id', new)
+            factory.set('id', str(self.next_factory))
             index = next((len(self.root) - i for i, e in enumerate(reversed(self.root)) if e.tag == 'factory'), None)
             if index is None:
                 index = next((i for i, e in enumerate(self.root) if e.tag != 'displayversion'), len(self.root))
             insert(self.root, index, factory)
-            self.factory_ids[new] = self.factory_uuids[uuid] = factory
         return factory.get('id')
 
     def clone(self, elem, parent, index, name, source=None, destination=None):
-        source = self if source is None else source
+        duplicate = source is None
+        source = self if duplicate else source
         source._movable(elem)
         if name is not None:
             xml_string(name, 'name')
-        if source is not self:
+        if not duplicate:
             for media in media_urls(elem):
                 candidate = media if media.is_absolute() else destination.parent / media
                 if not candidate.is_file():
@@ -291,7 +362,7 @@ class Graph:
                             dynamic[value] = self._new_id()
                         sub.set(attr, dynamic[value])
         for _, sub, attr, values in references(clone, source.ids.keys() | remap.keys(), source.factory_ids):
-            if source is not self and set(values) - remap.keys():
+            if not duplicate and set(values) - remap.keys():
                 outside = sorted(set(values) - remap.keys())
                 raise MotionError(f'Donor references outside its subtree: {", ".join(outside)}')
             if attr is None:
@@ -307,7 +378,7 @@ class Graph:
         for sub in clone.iter():
             if sub.tag == 'parameter' and (ident := sub.get('id')) in channel_ids:
                 sub.set('id', channel_ids[ident])
-            if source is not self and _numeric(ident := sub.get('factoryID')) and ident != '0':
+            if not duplicate and _numeric(ident := sub.get('factoryID')) and ident != '0':
                 if ident not in merged:
                     merged[ident] = self._factory(source, ident)
                 sub.set('factoryID', merged[ident])
@@ -320,32 +391,42 @@ class Graph:
         if name is not None:
             clone.set('name', name)
         _strip_layout(clone)
-        if source is self:
+        if duplicate:
             siblings = [c for c in parent if c.tag in NODE_TAGS and (c.tag in _EFFECT) == (elem.tag in _EFFECT)]
             index = siblings.index(elem) + 1
         insert(parent, self._slot(parent, clone, index), clone)
-        self._register(clone, parent)
         return clone.get('id')
+
+    def _order(self, elem):
+        path = []
+        while (parent := self.parents[elem]) is not None:
+            path.append(next(i for i, child in enumerate(parent) if child is elem))
+            elem = parent
+        return tuple(reversed(path))
 
     def delete(self, elem, force):
         self._movable(elem)
         subtree = set(elem.iter())
         ids = {e.get('id') for e in subtree if e.tag in _ID_TAGS}
-        refs = [(p, e, attr, values) for p, e, attr, values in references(self.root, self.ids, self.factory_ids)
-                if e not in subtree and not ids.isdisjoint(values)]
+        refs = [(p, e, attr, values) for candidate in self._ref_elements if candidate not in subtree
+                for p, e, attr, values in _references(self.parents[candidate], candidate, self.ids, self.factory_ids)
+                if not ids.isdisjoint(values)]
         blocking = {v for _, e, _, values in refs if e.tag not in _UI_REFS | {'target'}
                     for v in values if v in ids}
         if blocking and not force:
             raise MotionError(f'Node is referenced ({", ".join(sorted(blocking))}); use force to remove references')
+        if len(refs) > 1:
+            refs.sort(key=lambda row: self._order(row[1]))
         for parent, ref, attr, values in refs:
             if ref.tag in {'target', 'affecting', 'collapseState'}:
                 if ref in parent:
                     remove(parent, ref)
             elif attr is None:
                 remaining = [v for v in values if v not in ids]
+                touch(ref)
                 ref.text = ' '.join(remaining) or '0'
             else:
                 default = ref.get('default', '0') if ref.tag == 'parameter' else '0'
+                touch(ref)
                 ref.set(attr, '0' if default in ids else default)
         remove(self.parents[elem], elem)
-        self._unregister(elem)

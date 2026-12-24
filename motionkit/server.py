@@ -5,14 +5,16 @@ import json
 
 from mcp.server.fastmcp import FastMCP, Image
 
-from . import app, workflow
-from .document import Document, MotionError
+from . import app, history, workflow
+from .document import MotionError
 from .donors import find_donors
 
 server = FastMCP("motionkit", instructions=(
     "Edits Apple Motion documents (.motn .moti .moef .motr) and controls the installed Motion app. "
-    "Read with motion_inspect and motion_params, change with motion_edit; an open document reloads by itself. "
-    "Check the result with motion_render (real render) or motion_screenshot (window as shown)."))
+    "Read the file with motion_inspect and motion_params; edits return when the file is saved. "
+    "live.pending means Motion is re-reading it in the background. If Motion rejects the edits, they are rolled "
+    "back and the next call for that document reports the error. Finish a series of edits with wait=true or "
+    "a tool that talks to Motion, such as motion_screenshot or motion_render, to wait for the reload."))
 
 
 def tool(function):
@@ -33,49 +35,61 @@ def tool(function):
 @tool
 def motion_status():
     """Running state, open documents (path, unsaved changes) and open dialogs with their text and buttons."""
+    workflow.flush()
     return app.status()
 
 
 @tool
 def motion_open(path: str):
     """Open a document in Motion, starting Motion if needed."""
+    workflow.flush(path)
+    workflow.prepare(path)
     return app.open_document(path)
 
 
 @tool
 def motion_save(path: str, upgrade: bool = False):
     """Save an open document. upgrade=True accepts Motion's one-way conversion of files from older versions."""
+    workflow.flush(path)
     return app.save(path, upgrade)
 
 
 @tool
 def motion_close(path: str):
     """Close an open document. Refuses when it has unsaved changes."""
+    workflow.flush(path)
     return app.close(path)
 
 
 @tool
 def motion_inspect(path: str, depth: int | None = None):
-    """Project settings, published parameters and the layer tree (ids, names, types, timing) read from the file."""
-    document = Document.load(path)
-    return {"info": document.info(), "tree": document.tree(depth)}
+    """Project settings, published parameters and layer tree (ids, names, types, timing) read from the file."""
+    workflow.raise_live_error(path)
+    result = history.read(path, lambda document: {"info": document.info(), "tree": document.tree(depth)})
+    workflow.prepare(path)
+    return result
 
 
 @tool
 def motion_params(path: str, node: str, param: str | None = None, depth: int = 2):
-    """Parameters of a node (id, unique name or A/B path). With param, its value or keyframes."""
-    document = Document.load(path)
-    if param:
-        try:
-            return document.get(node, param)
-        except MotionError:
-            return document.params(node, param, depth)
-    return document.params(node, None, depth)
+    """Read parameters of a node (id, unique name or A/B path) from the file. With param, its value or keyframes."""
+    def query(document):
+        if param:
+            try:
+                return document.get(node, param)
+            except MotionError:
+                pass
+        return document.params(node, param or None, depth)
+
+    workflow.raise_live_error(path)
+    result = history.read(path, query)
+    workflow.prepare(path)
+    return result
 
 
 @tool
-def motion_edit(path: str, ops: list[dict], dry_run: bool = False, save_first: bool = False):
-    """Apply edits to the file as one undo step and reload it in Motion if it is open there.
+def motion_edit(path: str, ops: list[dict], dry_run: bool = False, save_first: bool = False, wait: bool = False):
+    """Save edits as one undo step. live.pending means Motion reloads in the background; wait=True waits for it.
 
     node: id, unique name or A/B path. param: alias (position, position.x, scale, rotation in degrees,
     opacity 0..1, anchor, crop.left, blendMode) or a path of names or ids such as Properties/Transform/Position/X.
@@ -93,24 +107,26 @@ def motion_edit(path: str, ops: list[dict], dry_run: bool = False, save_first: b
       {"op":"publish","node":..,"param":..,"name":..}  {"op":"unpublish","node":..,"param":..}
     save_first saves unsaved changes made in Motion before editing; without it such a document is refused.
     """
-    return workflow.edit(path, ops, dry_run, save_first)
+    return workflow.edit(path, ops, dry_run, save_first, wait)
 
 
 @tool
-def motion_undo(path: str, save_first: bool = False):
-    """Undo the last MotionKit edit of this file and reload it."""
-    return workflow.undo(path, save_first)
+def motion_undo(path: str, save_first: bool = False, wait: bool = False):
+    """Undo the last MotionKit edit. An open document reloads in the background unless wait=True."""
+    return workflow.undo(path, save_first, wait)
 
 
 @tool
-def motion_redo(path: str, save_first: bool = False):
-    """Redo the last undone MotionKit edit of this file and reload it."""
-    return workflow.redo(path, save_first)
+def motion_redo(path: str, save_first: bool = False, wait: bool = False):
+    """Redo the last undone MotionKit edit. An open document reloads in the background unless wait=True."""
+    return workflow.redo(path, save_first, wait)
 
 
 @tool
 def motion_create(source: str, destination: str, ops: list[dict] | None = None, open_in_motion: bool = False):
     """Copy a document or template to a new file, optionally edit and open it. Never overwrites."""
+    if open_in_motion:
+        workflow.flush(destination)
     return workflow.create(source, destination, ops or [], open_in_motion)
 
 
@@ -123,36 +139,42 @@ def motion_find_donors(kind: str, name: str | None = None, limit: int = 50):
 @tool
 def motion_reload(path: str):
     """Make Motion re-read an open document after another program changed the file."""
+    workflow.flush(path)
     return app.reload(path)
 
 
 @tool
 def motion_playhead(path: str | None = None, value: str | None = None):
     """Read the playhead, or move it to a frame number or timecode (in the format Motion displays)."""
+    workflow.flush(path)
     return app.playhead(path, value)
 
 
 @tool
 def motion_layers(path: str | None = None):
     """Rows visible in Motion's layer list, with selection and visibility."""
+    workflow.flush(path)
     return app.layers(path)
 
 
 @tool
 def motion_select(path: str | None = None, name: str | None = None, index: int | None = None):
     """Select one row of the layer list in Motion by name or index, and read its on-screen controls."""
+    workflow.flush(path)
     return {"selected": app.select(path, name, index), **app.inspector(path)}
 
 
 @tool
 def motion_menu(contains: str | None = None, path: list[str] | None = None, document: str | None = None):
     """List menu commands (filtered by text or action name), or run the one at `path`, e.g. ["File","Save"]."""
+    workflow.flush(document)
     return app.press_menu(path, document) if path else app.menu(contains, document)
 
 
 @tool
 def motion_dialog(button: str | None = None, value: str | None = None, field: int = 0):
     """Answer the open dialog: fill text field number `field` and/or press "default", "cancel" or a button label."""
+    workflow.flush()
     return app.dialog(button, value, field)
 
 
@@ -160,16 +182,19 @@ def motion_dialog(button: str | None = None, value: str | None = None, field: in
 def motion_render(output: str, path: str | None = None, frame: str | None = None, destination: str | None = None,
                   overwrite: bool = False):
     """Render to `output`: the current (or given) frame as an image, or a movie with a named share destination."""
+    workflow.flush(path)
     return app.export(output, path, destination, frame, overwrite=overwrite)
 
 
 @tool
 def motion_destinations(path: str | None = None):
     """Names of the share destinations that motion_render accepts."""
+    workflow.flush(path)
     return app.destinations(path)
 
 
 @tool
 def motion_screenshot(output: str, path: str | None = None):
     """Capture the document window as an image file and return it."""
+    workflow.flush(path)
     return Image(path=app.screenshot(output, path)["path"])

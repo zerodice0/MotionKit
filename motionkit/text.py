@@ -5,7 +5,7 @@ import re
 from xml.etree.ElementTree import Element
 
 from .params import GROUP, SCALAR, channel, integer, new_channel, number, scalar, write_scalar
-from .xmlio import MotionError, insert, put, remove, xml_string
+from .xmlio import MotionError, insert, put, remove, touch, xml_string
 
 
 def text_value(node):
@@ -87,10 +87,9 @@ def _resize_runs(node, old, new):
         remove(node, run)
     offset, seen = 0, set()
     for i, (original, size) in enumerate(segments, index):
-        run = copy.copy(original) if original in seen else original
-        if run is not original:
-            run.attrib = dict(original.attrib)
+        run = copy.deepcopy(original) if original in seen else original
         seen.add(original)
+        touch(run)
         run.set('offset', str(offset))
         run.set('length', str(size))
         insert(node, i, run)
@@ -132,6 +131,7 @@ def edit_text(node, value, graph):
     if old != value:
         _resize_runs(node, old, value)
         _resize_paragraphs(node, old, value, graph)
+        touch(text)
         text.text = value
 
 
@@ -176,6 +176,7 @@ def edit_style(node, op, graph):
             style = copy.deepcopy(old)
             ident = graph._new_id()
             style.set('id', ident)
+            touch(run)
             run.set('style', ident)
             insert(node, list(node).index(old) + 1, style)
         selected = [style]

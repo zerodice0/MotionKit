@@ -4,13 +4,18 @@ Documents are opened with an Apple event; menus, dialogs, selection and the
 playhead use the accessibility API (helper/, built on first use).
 """
 
+import atexit
 from functools import lru_cache
 import json
+import os
 from pathlib import Path
 import plistlib
+import selectors
 import shutil
 import subprocess
+from threading import Lock, Thread
 import time
+from unicodedata import normalize
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,13 +51,119 @@ def _build_helper():
     partial.replace(HELPER)
 
 
+def _helper_identity():
+    try:
+        stat = HELPER.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+class _Helper:
+    def __init__(self):
+        self._lock = Lock()
+        self._process = None
+        self._identity = None
+        self._stderr_tail = bytearray()
+        self._closing = False
+
+    def _drain_stderr(self, stream):
+        while chunk := stream.read(8192):
+            self._stderr_tail.extend(chunk)
+            del self._stderr_tail[:-4000]
+
+    def _start(self):
+        _build_helper()
+        self._identity = _helper_identity()
+        self._stderr_tail.clear()
+        process = subprocess.Popen([str(HELPER), "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, bufsize=0)
+        self._process = process
+        self._stderr_reader = Thread(target=self._drain_stderr, args=(process.stderr,), daemon=True)
+        self._stderr_reader.start()
+        os.set_blocking(process.stdin.fileno(), False)
+        os.set_blocking(process.stdout.fileno(), False)
+
+    def _stop(self):
+        if (process := self._process) is None:
+            return
+        process.kill()
+        process.wait()
+        self._stderr_reader.join()
+        for stream in (process.stdin, process.stdout, process.stderr):
+            stream.close()
+        self._process = None
+
+    def close(self):
+        # Wake an in-flight request before waiting for its lock at interpreter exit.
+        self._closing = True
+        if (process := self._process) is not None:
+            process.kill()
+        with self._lock:
+            self._stop()
+
+    @staticmethod
+    def _exchange(process, request, timeout):
+        remaining_request = memoryview(request)
+        reply = bytearray()
+        end = time.monotonic() + timeout
+        # Bound both directions by the deadline, including a request larger than the pipe.
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdin, selectors.EVENT_WRITE)
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while (remaining := end - time.monotonic()) > 0:
+                for key, event in selector.select(remaining):
+                    try:
+                        if event & selectors.EVENT_WRITE:
+                            sent = os.write(key.fd, remaining_request)
+                            remaining_request = remaining_request[sent:]
+                            if not remaining_request:
+                                selector.unregister(key.fileobj)
+                            continue
+                        chunk = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        raise EOFError("motion-ax closed its reply pipe")
+                    if chunk.endswith(b"\n") and not reply:
+                        return json.loads(chunk)
+                    reply.extend(chunk)
+                    if chunk.endswith(b"\n"):
+                        return json.loads(reply)
+        raise TimeoutError
+
+    def call(self, command, options, timeout):
+        request = (json.dumps({"command": command, "options": options}, separators=(",", ":")) + "\n").encode()
+        with self._lock:
+            process = self._process
+            if not self._closing and (process is None or process.poll() is not None
+                                      or self._identity != _helper_identity()):
+                self._stop()
+                self._start()
+                process = self._process
+            if self._closing:
+                raise AppError("helper_crashed", "motion-ax is shutting down")
+            try:
+                return self._exchange(process, request, timeout)
+            except TimeoutError:
+                self._stop()
+                raise AppError("helper_timeout", f"motion-ax {command} timed out after {timeout} s") from None
+            except (OSError, EOFError, ValueError) as error:
+                self._stop()
+                tail = self._stderr_tail.decode(errors="replace")[-1000:]
+                raise AppError("helper_crashed", tail or f"{error} (exit {process.returncode})") from error
+            except BaseException:
+                self._stop()
+                raise
+
+
+_helper = _Helper()
+atexit.register(_helper.close)
+
+
 def call(command, timeout=90, **options):
-    _build_helper()
     options = {k: v for k, v in options.items() if v is not None}
-    done = subprocess.run([str(HELPER), command, json.dumps(options)], capture_output=True, text=True, timeout=timeout)
-    if not done.stdout.strip():
-        raise AppError("helper_crashed", done.stderr[-1000:] or f"motion-ax exited with {done.returncode}")
-    answer = json.loads(done.stdout)
+    answer = _helper.call(command, options, timeout)
     if not answer["ok"]:
         raise AppError(answer["error"], answer["message"])
     return answer["result"]
@@ -83,10 +194,14 @@ def status():
     return call("status")
 
 
+def document_state(path):
+    return call("document", path=_absolute(path))
+
+
 def _document(path, state=None):
-    path = _absolute(path)
+    path = normalize("NFC", _absolute(path))
     for document in (state or status()).get("documents", []):
-        if document.get("path") and _absolute(document["path"]) == path:
+        if document.get("path") and normalize("NFC", _absolute(document["path"])) == path:
             return document
     return None
 
@@ -96,16 +211,17 @@ def _dialog_text(state):
                      for d in state.get("dialogs", []))
 
 
-def _wait(check, seconds, code, message):
+def _wait(check, seconds, code, message, interval=0.025):
     end = time.monotonic() + seconds
     while True:
         value = check()
         if value:
             return value
-        if time.monotonic() >= end:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
             state = status()
             raise AppError(code, message + (f" (dialog: {_dialog_text(state)})" if state.get("dialogs") else ""))
-        time.sleep(0.15)
+        time.sleep(min(interval, remaining))
 
 
 def _clear_startup(notices, timeout=90):
@@ -144,11 +260,10 @@ def open_document(path, timeout=60):
     if not Path(path).is_file():
         raise AppError("not_found", f"No such file: {path}")
     launch()
-    state = status()
-    if _document(path, state):
+    if document_state(path)["open"]:
         return {"path": path, "opened": False}
     call("open", timeout=timeout + 10, path=path)
-    _wait(lambda: _document(path), timeout, "open_failed", f"Motion did not open {path}")
+    _wait(lambda: document_state(path)["open"], timeout, "open_failed", f"Motion did not open {path}")
     return {"path": path, "opened": True}
 
 
@@ -178,8 +293,8 @@ def dialog(button=None, value=None, field=0):
 def save(path, upgrade=False, timeout=60):
     """Save the open document. `upgrade` accepts Motion's one-way format conversion."""
     path = _absolute(path)
-    document = _document(path)
-    if not document:
+    document = document_state(path)
+    if not document["open"]:
         raise AppError("not_open", f"Not open in Motion: {path}")
     if not document["edited"]:
         return {"path": path, "saved": False}
@@ -210,32 +325,18 @@ def save(path, upgrade=False, timeout=60):
 
 def reload(path):
     """Make Motion re-read the file from disk, keeping the playhead where it was."""
-    path = _absolute(path)
-    document = _document(path)
-    if not document:
-        raise AppError("not_open", f"Not open in Motion: {path}")
-    if document["edited"]:
-        raise AppError("unsaved_changes", "The document has unsaved changes in Motion; save or undo them first")
-    position = call("playhead", document=path)["value"]
-    command("revert", path)
-    state = status()
-    if state.get("dialogs"):
-        raise AppError("reload_failed", f"Motion reports: {_dialog_text(state)}")
-    if not _document(path, state):
-        raise AppError("reload_failed", "The document closed instead of reloading")
-    call("playhead", document=path, value=position)
-    return {"path": path, "reloaded": True, "playhead": position}
+    return call("reload", path=_absolute(path), titles=_command_titles("revert"))
 
 
 def close(path):
     path = _absolute(path)
-    document = _document(path)
-    if not document:
+    document = document_state(path)
+    if not document["open"]:
         return {"path": path, "closed": False}
     if document["edited"]:
         raise AppError("unsaved_changes", "The document has unsaved changes in Motion; save or undo them first")
     command("close", path)
-    _wait(lambda: not _document(path), 15, "close_failed", f"Motion did not close {path}")
+    _wait(lambda: not document_state(path)["open"], 15, "close_failed", f"Motion did not close {path}")
     return {"path": path, "closed": True}
 
 
@@ -343,7 +444,7 @@ def export(output, path=None, destination=None, frame=None, timeout=900, overwri
         previous = current
         return current[0] if stable else None
 
-    rendered = _wait(finished, timeout, "export_timeout", f"Rendering did not finish; look for {name} in {folder}")
+    rendered = _wait(finished, timeout, "export_timeout", f"Rendering did not finish; look for {name} in {folder}", 0.15)
     target = output if output.suffix.lower() == rendered.suffix.lower() else output.with_name(output.name + rendered.suffix)
     if target.exists() and not overwrite:
         raise AppError("exists", f"{target} exists; the new render is at {rendered}")

@@ -11,7 +11,7 @@ func standardButton(_ dialog: AXUIElement, _ name: String) -> AXUIElement? {
 }
 
 /// Modal windows and sheets, with what they say and which buttons they have.
-func dialogs(_ motion: Motion) -> [(element: AXUIElement, info: [String: Any])] {
+func dialogs(_ windows: [AXUIElement]) -> [(element: AXUIElement, info: [String: Any])] {
     var found: [(AXUIElement, [String: Any])] = []
     func describe(_ element: AXUIElement, _ kind: String, _ owner: String) {
         let texts = descendants(element, depth: 6) { string($0, "AXRole") == "AXStaticText" }
@@ -25,7 +25,7 @@ func dialogs(_ motion: Motion) -> [(element: AXUIElement, info: [String: Any])] 
         }
         found.append((element, info))
     }
-    for window in motion.windows {
+    for window in windows {
         // A sheet blocks its window, so only the sheet can be answered.
         if let sheet = children(window).first(where: { string($0, "AXRole") == "AXSheet" }) {
             describe(sheet, "sheet", string(window, "AXTitle"))
@@ -39,20 +39,33 @@ func dialogs(_ motion: Motion) -> [(element: AXUIElement, info: [String: Any])] 
     return found
 }
 
+func isEdited(_ window: AXUIElement) -> Bool {
+    linked(window, "AXCloseButton").map { flag($0, "AXEdited") } ?? false
+}
+
+func documentState() throws -> Any {
+    guard let path = option("path") else { throw Failure(code: "usage", message: "path is required") }
+    guard let motion = Motion.accessible(), let window = motion.openedDocument(path) else {
+        return ["open": false, "edited": false]
+    }
+    return ["open": true, "edited": isEdited(window)]
+}
+
 func status() throws -> Any {
-    guard let app = Motion.running() else { return ["running": false, "trusted": AXIsProcessTrusted()] }
-    var result: [String: Any] = ["running": true, "pid": Int(app.processIdentifier), "trusted": AXIsProcessTrusted(),
+    let trusted = AXIsProcessTrusted()
+    guard let app = Motion.running() else { return ["running": false, "trusted": trusted] }
+    var result: [String: Any] = ["running": true, "pid": Int(app.processIdentifier), "trusted": trusted,
                                  "bundlePath": app.bundleURL?.path ?? ""]
-    guard AXIsProcessTrusted() else { return result }
-    let motion = try Motion()
+    guard trusted else { return result }
+    let motion = Motion(app: app), windows = motion.windows
     result["frontmost"] = flag(motion.element, "AXFrontmost")
-    result["documents"] = motion.windows.filter { string($0, "AXSubrole") == "AXStandardWindow" }.map { window -> [String: Any] in
+    result["documents"] = windows.filter { string($0, "AXSubrole") == "AXStandardWindow" }.map { window -> [String: Any] in
         var item: [String: Any] = ["title": string(window, "AXTitle"), "main": flag(window, "AXMain"),
-                                   "edited": linked(window, "AXCloseButton").map { flag($0, "AXEdited") } ?? false]
+                                   "edited": isEdited(window)]
         if let path = Motion.path(of: window) { item["path"] = path }
         return item
     }
-    result["dialogs"] = dialogs(motion).map(\.info)
+    result["dialogs"] = dialogs(windows).map(\.info)
     return result
 }
 
@@ -64,7 +77,7 @@ func launch() throws -> Any {
         outcome = app.map { .success($0) } ?? .failure(error ?? Failure(code: "launch_failed", message: "Motion did not start"))
     }
     let end = Date().addingTimeInterval(60)
-    while outcome == nil && Date() < end { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+    while outcome == nil && Date() < end { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
     switch outcome {
     case .success(let app)?: return ["pid": Int(app.processIdentifier), "launched": true]
     case .failure(let error)?: throw Failure(code: "launch_failed", message: error.localizedDescription)
@@ -114,7 +127,73 @@ func menuItems(_ motion: Motion) throws -> [MenuItem] {
     return items
 }
 
-func trimmed(_ title: String) -> String { title.trimmingCharacters(in: CharacterSet(charactersIn: ".… ")) }
+private let titlePadding = CharacterSet(charactersIn: ".… ")
+
+func trimmed(_ title: String) -> String { title.trimmingCharacters(in: titlePadding) }
+
+enum MenuQuery: Hashable {
+    case path([String])
+    case titles(Set<String>, String?)
+
+    init() {
+        if let path = options["path"] as? [String] {
+            self = .path(path.map(trimmed))
+        } else {
+            self = .titles(Set((options["titles"] as? [String] ?? []).map(trimmed)), option("action"))
+        }
+    }
+
+    func matches(_ item: MenuItem) -> Bool {
+        switch self {
+        case .path(let path): return item.path.map(trimmed) == path
+        case .titles(let titles, let action):
+            return titles.contains(trimmed(item.path.last!)) && matchesAction(item, action)
+        }
+    }
+
+    func isCurrent(_ item: MenuItem) -> Bool {
+        guard string(item.element, "AXTitle") == item.path.last! else { return false }
+        if case .titles(_, let action) = self { return matchesAction(item, action) }
+        return true
+    }
+
+    private func matchesAction(_ item: MenuItem, _ action: String?) -> Bool {
+        action == nil || string(item.element, "AXIdentifier") == action
+    }
+}
+
+func menuItem(_ motion: Motion, _ query: MenuQuery) throws -> MenuItem {
+    if let item = motion.cache.menus[query], query.isCurrent(item) { return item }
+    motion.cache.menus[query] = nil
+    let hits = try menuItems(motion).filter(query.matches)
+    guard let item = hits.first else { throw Failure(code: "menu_not_found", message: "No such menu item") }
+    guard hits.count == 1 else {
+        throw Failure(code: "menu_ambiguous", message: hits.map { $0.path.joined(separator: " > ") }.joined(separator: "; "))
+    }
+    motion.cache.menus[query] = item
+    return item
+}
+
+func pressMenuItem(_ motion: Motion, _ beforePress: (() throws -> Void)? = nil) throws -> MenuItem {
+    let query = MenuQuery()
+    var path: [String] = []
+    // Motion validates its menus lazily after activation; pressing a disabled item silently does nothing.
+    guard let item = try wait(2, { () throws -> MenuItem? in
+        let item = try menuItem(motion, query)
+        path = item.path
+        guard flag(item.element, "AXEnabled") else { return nil }
+        if let beforePress {
+            try beforePress()
+            guard query.isCurrent(item), flag(item.element, "AXEnabled") else { return nil }
+        }
+        return item
+    }) else {
+        throw Failure(code: "menu_disabled", message: path.joined(separator: " > ") + " is disabled now")
+    }
+    try press(item.element)
+    _ = string(motion.element, "AXTitle") // answered only once the main thread is free again
+    return item
+}
 
 func listMenu() throws -> Any {
     let motion = try Motion()
@@ -126,37 +205,25 @@ func listMenu() throws -> Any {
         .map { ["path": $0.path, "enabled": flag($0.element, "AXEnabled"), "action": string($0.element, "AXIdentifier")] }
 }
 
+func checkDialogs(_ motion: Motion) throws {
+    if let first = dialogs(motion.windows).first {
+        let title = first.info["title"] ?? "", texts = first.info["texts"] ?? ""
+        throw Failure(code: "dialog_open", message: "A dialog is open: \(title) \(texts)")
+    }
+}
+
 /// Presses a menu item given its full path, or any of `titles` (the same command in several languages).
 func pressMenu() throws -> Any {
     let motion = try Motion()
-    if let first = dialogs(motion).first {
-        throw Failure(code: "dialog_open", message: "A dialog is open: \(first.info["title"] ?? "") \(first.info["texts"] ?? "")")
-    }
+    try checkDialogs(motion)
     if options["activate"] as? Bool ?? true { try motion.activate(motion.document(option("document"))) }
-    let path = (options["path"] as? [String])?.map(trimmed)
-    let titles = Set((options["titles"] as? [String] ?? []).map(trimmed))
-    let action = option("action")
-    let hits = try menuItems(motion).filter { item in
-        if let path { return item.path.map(trimmed) == path }
-        return titles.contains(trimmed(item.path.last!)) && (action == nil || string(item.element, "AXIdentifier") == action)
-    }
-    guard let item = hits.first else { throw Failure(code: "menu_not_found", message: "No such menu item") }
-    guard hits.count == 1 else {
-        throw Failure(code: "menu_ambiguous", message: hits.map { $0.path.joined(separator: " > ") }.joined(separator: "; "))
-    }
-    // Menu validation follows activation by a moment.
-    guard wait(2, { flag(item.element, "AXEnabled") ? true : nil }) != nil else {
-        throw Failure(code: "menu_disabled", message: item.path.joined(separator: " > ") + " is disabled now")
-    }
-    try press(item.element)
-    _ = string(motion.element, "AXTitle") // answered only once the main thread is free again
-    return ["path": item.path]
+    return ["path": try pressMenuItem(motion).path]
 }
 
 // MARK: - Dialogs
 
 func dialog(_ motion: Motion) throws -> AXUIElement {
-    guard let first = dialogs(motion).first else {
+    guard let first = dialogs(motion.windows).first else {
         throw Failure(code: "no_dialog", message: "No dialog is open")
     }
     return first.element
@@ -229,26 +296,89 @@ func selectLayer() throws -> Any {
     return info
 }
 
+private let timeShape = try! NSRegularExpression(pattern: "^-?[0-9]+([:;][0-9]+)*$")
+
+func isTime(_ value: String) -> Bool {
+    timeShape.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil
+}
+
 /// The timing display is the only text field outside lists that holds a frame number or timecode.
-func playhead() throws -> Any {
-    let motion = try Motion(), window = try motion.document(option("document"))
-    let shape = try NSRegularExpression(pattern: "^-?[0-9]+([:;][0-9]+)*$")
-    func isTime(_ text: String) -> Bool { shape.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil }
-    func find(_ element: AXUIElement, _ depth: Int) -> AXUIElement? {
+func timingDisplay(_ window: AXUIElement) throws -> (field: AXUIElement, value: String) {
+    func find(_ element: AXUIElement, _ depth: Int) -> (AXUIElement, String)? {
         let role = string(element, "AXRole")
-        if role == "AXTextField" && isTime(string(element, "AXValue")) { return element }
+        if role == "AXTextField" {
+            let value = string(element, "AXValue")
+            if isTime(value) { return (element, value) }
+        }
         if depth == 0 || role == "AXOutline" || role == "AXScrollArea" || role == "AXBrowser" { return nil }
         for child in children(element) { if let hit = find(child, depth - 1) { return hit } }
         return nil
     }
-    guard let field = find(window, 8) else { throw Failure(code: "no_playhead", message: "The timing display was not found") }
+    guard let display = find(window, 8) else {
+        throw Failure(code: "no_playhead", message: "The timing display was not found")
+    }
+    return display
+}
+
+func setPlayhead(_ motion: Motion, _ field: AXUIElement, _ value: String) throws {
+    try set(field, "AXValue", value as NSString)
+    AXUIElementPerformAction(field, "AXConfirm" as CFString)
+    _ = string(motion.element, "AXTitle")
+}
+
+func playhead() throws -> Any {
+    let motion = try Motion(), window = try motion.document(option("document"))
+    let display = try timingDisplay(window)
     if let value = option("value") {
         guard isTime(value) else { throw Failure(code: "usage", message: "Pass a frame number or a timecode") }
-        try set(field, "AXValue", value as NSString)
-        AXUIElementPerformAction(field, "AXConfirm" as CFString)
-        _ = string(motion.element, "AXTitle")
+        try setPlayhead(motion, display.field, value)
+        return ["value": string(display.field, "AXValue")]
     }
-    return ["value": string(field, "AXValue")]
+    return ["value": display.value]
+}
+
+func reloadDocument() throws -> Any {
+    guard let path = option("path") else { throw Failure(code: "usage", message: "path is required") }
+    guard let motion = Motion.accessible(), let window = motion.openedDocument(path) else {
+        throw Motion.notOpen(path)
+    }
+    func checkEdited() throws {
+        if isEdited(window) {
+            throw Failure(code: "unsaved_changes",
+                          message: "The document has unsaved changes in Motion; save or undo them first")
+        }
+    }
+    try checkEdited()
+    try checkDialogs(motion)
+    let position = try timingDisplay(window).value
+    if !motion.isFrontmost(window) { try motion.activate(window) }
+    _ = try pressMenuItem(motion) {
+        guard let current = motion.openedDocument(path), CFEqual(current, window) else {
+            throw Motion.notOpen(path)
+        }
+        guard motion.isFrontmost(window) else {
+            throw Failure(code: "not_frontmost", message: "Motion could not be brought to the front")
+        }
+        try checkEdited()
+    }
+    let windows = motion.windows
+    let alerts = dialogs(windows)
+    if !alerts.isEmpty {
+        let text = alerts.map { alert in
+            let title = alert.info["title"] as? String ?? ""
+            let texts = alert.info["texts"] as? [String] ?? []
+            let buttons = alert.info["buttons"] as? [String] ?? []
+            return ([title] + texts + ["[\(buttons.joined(separator: ", "))]"])
+                .filter { !$0.isEmpty }.joined(separator: " ")
+        }.joined(separator: "; ")
+        throw Failure(code: "reload_failed", message: "Motion reports: \(text)")
+    }
+    guard let reloaded = motion.openedDocument(path, windows: windows) else {
+        throw Failure(code: "reload_failed", message: "The document closed instead of reloading")
+    }
+    let display = try timingDisplay(reloaded)
+    if position != display.value { try setPlayhead(motion, display.field, position) }
+    return ["path": path, "reloaded": true, "playhead": position]
 }
 
 /// Window number for screencapture, and where the canvas is inside the window.

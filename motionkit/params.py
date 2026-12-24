@@ -3,7 +3,7 @@
 from math import degrees, isfinite, radians
 from xml.etree.ElementTree import Element
 
-from .xmlio import MotionError, insert, remove
+from .xmlio import MotionError, insert, remove, touch
 
 
 GROUP = '8589938704'
@@ -215,6 +215,7 @@ def write_scalar(elem, value):
         return
     for curve in curves:
         remove(elem, curve)
+    touch(elem)
     elem.set('value', value)
 
 

@@ -1,6 +1,5 @@
 """Read and edit Apple Motion projects without opening Motion."""
 
-import copy
 from fractions import Fraction
 from pathlib import Path
 from xml.etree.ElementTree import Element
@@ -11,7 +10,7 @@ from .graph import Graph, objects, plugin
 from .params import (VECTORS, describe, describe_one, has_catalog, input_value, integer, number,
                      resolve, scalar, vector, writable, write_scalar)
 from .text import edit_style, edit_text, text_value
-from .xmlio import MotionError, Source, insert, put, remove, xml_string
+from .xmlio import Journal, MotionError, Source, insert, put, remove, touch, xml_string
 
 
 KINDS = {'.motn': 'project', '.moti': 'title', '.moef': 'effect', '.motr': 'transition'}
@@ -49,9 +48,9 @@ class Document:
             raise MotionError(f'Unsupported Motion extension: {self.path.suffix}')
         self._source = Source(data)
         self._root = self._source.root
-        self._tokens = self._source.tokens
         self._bytes = data
         self._graph_cache = None
+        self.change = None
         self._bind()
         return self
 
@@ -79,9 +78,14 @@ class Document:
             self._graph_cache = Graph(self._root, self._scene)
         return self._graph_cache
 
+    def prepare(self):
+        """Build the indexes that the first edit needs."""
+        self._graph
+        self._source.prepare()
+
     def to_bytes(self) -> bytes:
         if self._bytes is None:
-            self._bytes = self._source.render(self._root, self._tokens)
+            self._bytes = self._source.render()
         return self._bytes
 
     def info(self) -> dict:
@@ -167,39 +171,52 @@ class Document:
         result['keyframes'] = points
         return result
 
-    def apply(self, ops) -> list[dict]:
+    def apply(self, ops, load=None) -> list[dict]:
         if not isinstance(ops, (list, tuple)):
             raise MotionError('ops must be a list')
         if not ops:
+            self.change = None
             return []
-        work = copy.copy(self)
-        work._root = copy.deepcopy(self._root)
-        work._tokens = {new: token for new, old in zip(work._root.iter(), self._root.iter())
-                        if (token := self._tokens.get(old)) is not None}
-        work._bytes = work._graph_cache = None
-        work._bind()
+        journal = Journal(self._graph)
         results = []
-        for i, op in enumerate(ops):
-            try:
-                kind = op.get('op') if isinstance(op, dict) else None
-                if not isinstance(kind, str) or kind not in _OPS:
-                    raise MotionError(f'Unknown op: {kind!r}')
-                required, optional = _OPS[kind]
-                fields(op, ('op', *required.split()), optional.split())
-                results.append(work._apply(kind, op))
-            except (MotionError, OSError, OverflowError, TypeError) as exc:
-                raise MotionError(f'op {i}: {exc}') from exc
-        self.__dict__.update(work.__dict__)
+        try:
+            with journal:
+                for i, op in enumerate(ops):
+                    try:
+                        kind = op.get('op') if isinstance(op, dict) else None
+                        if not isinstance(kind, str) or kind not in _OPS:
+                            raise MotionError(f'Unknown op: {kind!r}')
+                        required, optional = _OPS[kind]
+                        fields(op, ('op', *required.split()), optional.split())
+                        results.append(self._apply(kind, op, load))
+                    except (MotionError, OSError, OverflowError, TypeError) as exc:
+                        raise MotionError(f'op {i}: {exc}') from exc
+                # IDs freed by an op must not be handed out again within the same list.
+                journal.graph._finish()
+        except BaseException:
+            journal.swap()
+            self._bind()
+            raise
+        if journal.states:
+            self._source.changed(journal, remember=True)
+            self._bytes = None
+        self.change = journal
         return results
 
-    def _apply(self, kind, op):
+    def toggle(self, change, data=None):
+        change.swap()
+        self._bind()
+        self._source.changed(change)
+        self._bytes = data
+
+    def _apply(self, kind, op, load):
         result = {'op': kind}
         if kind == 'project':
             self._edit_project(op)
             return result
         graph = self._graph
         if kind == 'copyFrom':
-            donor = Document.load(op['source'])
+            donor = (Document.load if load is None else load)(op['source'])
             parent = self._scene if op['parent'] is None else graph.resolve(op['parent'])
             if 'index' in op:
                 integer(op['index'], 'index')
@@ -290,6 +307,7 @@ class Document:
             index = next((i for i, c in enumerate(node) if c.tag in ('foldFlags', 'baseFlags', 'parameter')), len(node))
             timing = insert(node, index, Element('timing', {'in': '0 1 1 0', 'out': cmtime((self._frames - 1) * self._fd),
                                                             'offset': '0 1 1 0'}))
+        touch(timing)
         timing.attrib.update(values)
 
     @staticmethod
@@ -302,8 +320,11 @@ class Document:
             base = node.find('baseFlags')
             if base is None:
                 raise MotionError('Node has no baseFlags for its enabled state')
-            insert(node, list(node).index(base) + 1, Element('enabled')).text = '0'
+            elem = Element('enabled')
+            elem.text = '0'
+            insert(node, list(node).index(base) + 1, elem)
         else:
+            touch(matches[0])
             matches[0].text = '0'
 
     def _edit_project(self, op):
@@ -321,6 +342,7 @@ class Document:
             item = self._settings.find('backgroundColor')
             if item is None:
                 item = insert(self._settings, len(self._settings), Element('backgroundColor'))
+            touch(item)
             for key, value in zip(('red', 'green', 'blue', 'alpha'), color):
                 item.set(key, scalar(number(value, 'background', 0, 1)))
             if 'alpha' not in item.attrib:
@@ -341,13 +363,16 @@ class Document:
                 target = insert(self._scene, index, Element(tag, {'offset': '0 1 1 0', 'duration': cmtime(old_length)}))
             start, length = read_time(target.get('offset')), read_time(target.get('duration'))
             if tag == 'timeRange' or start == 0 and length == old_length:
+                touch(target)
                 target.set('duration', cmtime(new_length))
             elif start + length > new_length:
                 start = min(start, new_end)
+                touch(target)
                 target.set('offset', cmtime(start))
                 target.set('duration', cmtime(new_length - start))
         current = self._scene.find('currentFrame')
         if current is not None and read_time(current.text) > new_end:
+            touch(current)
             current.text = cmtime(new_end)
         for timing in self._scene.iter('timing'):
             try:
@@ -356,6 +381,7 @@ class Document:
             except MotionError:
                 continue
             if full_span:
+                touch(timing)
                 timing.set('out', cmtime(new_end))
         self._frames = frames
 
@@ -374,6 +400,7 @@ class Document:
             if target is None:
                 insert(settings, len(settings), Element('target', {'object': ident, 'channel': path, 'name': name}))
             else:
+                touch(target)
                 target.set('name', name)
         elif settings is not None:
             for target in settings.findall('target'):

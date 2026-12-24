@@ -4,7 +4,7 @@ from fractions import Fraction
 from xml.etree.ElementTree import Element, SubElement
 
 from .params import current, input_value, output_value, scalar, writable, write_scalar
-from .xmlio import MotionError, insert, put, remove
+from .xmlio import MotionError, insert, remove, touch
 
 
 # Bundled Enabled channels use 0, linear Retime Value ramps use 1, and
@@ -146,7 +146,9 @@ def edit_curve(elem, spec, units, keys, replace, fd):
         first_value = scalar(input_value(keys[min(keys)][0], units))
         attrs = {'type': '1', 'default': default or '0', 'value': current(elem, spec) or first_value}
         curve = insert(elem, len(elem), Element('curve', attrs))
-    elem.attrib.pop('value', None)
+    if 'value' in elem.attrib:
+        touch(elem)
+        del elem.attrib['value']
     old = curve.findall('keypoint')
     points = {} if replace else {read_time(k.findtext('time')): k for k in old}
     count = curve.find('numberOfKeypoints')
@@ -165,15 +167,16 @@ def edit_curve(elem, spec, units, keys, replace, fd):
         if time in keys and key.get('interpolation') is None:
             previous = time - times[i - 1] if i else (times[1] - time if len(times) > 1 else fd)
             following = times[i + 1] - time if i + 1 < len(times) else previous
-            put(key, 'inputTangentTime', scalar(-float(previous / 3)))
-            put(key, 'inputTangentValue', 0)
-            put(key, 'outputTangentTime', scalar(float(following / 3)))
-            put(key, 'outputTangentValue', 0)
+            SubElement(key, 'inputTangentTime').text = scalar(-float(previous / 3))
+            SubElement(key, 'inputTangentValue').text = '0'
+            SubElement(key, 'outputTangentTime').text = scalar(float(following / 3))
+            SubElement(key, 'outputTangentValue').text = '0'
     index = next((i for i, child in enumerate(curve) if child.tag == 'keypoint'), len(curve))
     for key in reversed(old):
         remove(curve, key)
     for i, time in enumerate(times, index):
         insert(curve, i, points[time])
+    touch(count)
     count.text = str(len(times))
 
 
