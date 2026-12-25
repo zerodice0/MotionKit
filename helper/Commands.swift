@@ -69,6 +69,27 @@ func status() throws -> Any {
     return result
 }
 
+/// Whether the tool that encoded an earlier export is still there. It quits up to half a second after the file is done.
+func transcoding() throws -> Any {
+    guard let app = Motion.running() else { return ["transcoding": false] }
+    var query = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(getuid())], size = 0
+    var processes = [kinfo_proc]()
+    repeat {
+        guard sysctl(&query, 4, nil, &size, nil, 0) == 0 else {
+            throw Failure(code: "failed", message: "The running processes could not be read")
+        }
+        size += 16 * MemoryLayout<kinfo_proc>.stride
+        processes = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.stride)
+    } while sysctl(&query, 4, &processes, &size, nil, 0) != 0 && errno == ENOMEM
+    // The list includes processes that ended but were not collected yet; the name is cut to 16 characters.
+    let found = processes.prefix(size / MemoryLayout<kinfo_proc>.stride).contains { process in
+        process.kp_eproc.e_ppid == app.processIdentifier && withUnsafeBytes(of: process.kp_proc.p_comm) { name in
+            String(decoding: name.prefix { $0 != 0 }, as: UTF8.self).hasPrefix("ProTranscoder")
+        }
+    }
+    return ["transcoding": found]
+}
+
 func launch() throws -> Any {
     if let app = Motion.running() { return ["pid": Int(app.processIdentifier), "launched": false] }
     let url = URL(fileURLWithPath: option("app") ?? "/Applications/Motion.app")

@@ -305,6 +305,15 @@ def _root_index(base, cache, select):
     return index, select(index)
 
 
+def prepare():
+    """Index the installed templates now, so that the first search does not have to."""
+    cache = _cache_path()
+    with _LOCK:
+        for base in DEFAULT_ROOTS:
+            if base.exists():
+                _root_index(base, cache, lambda index: None)
+
+
 def parameter_defaults(node, factory_uuid):
     key = identity(node, factory_uuid)
     if key is None:

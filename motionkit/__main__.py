@@ -3,9 +3,10 @@
 import argparse
 import json
 from pathlib import Path
+import subprocess
 import sys
 
-from . import app, history, workflow
+from . import app, donors, history, workflow
 from .document import Document, MotionError
 
 
@@ -32,6 +33,7 @@ def _parser():
     path = (["path"], {})
     save_first = (["--save-first"], {"action": "store_true", "help": "save unsaved changes in Motion before editing"})
     add("serve", "run the MCP server on stdio")
+    add("index", "index the installed templates now instead of during the first search")
     add("status", "show running state, documents and dialogs")
     add("inspect", "show settings and layers of a file", path)
     add("params", "show parameters of a node", path, (["node"], {}), (["param"], {"nargs": "?"}),
@@ -57,6 +59,7 @@ def _parser():
 
 def run(args):
     match args.command:
+        case "index": return donors.prepare()
         case "status": return app.status()
         case "inspect":
             document = Document.load(args.path)
@@ -81,6 +84,9 @@ def main():
     args = _parser().parse_args()
     if args.command == "serve":
         from .server import server
+        # A separate process, because indexing takes seconds and would slow down edits in this one.
+        subprocess.Popen([sys.executable, "-m", "motionkit", "index"], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         server.run()
         return 0
     try:

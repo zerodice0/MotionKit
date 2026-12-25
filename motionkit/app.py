@@ -426,8 +426,7 @@ def _quit_during(error):
 def export(output, path=None, destination=None, frame=None, timeout=900, overwrite=False, save_only=False):
     """Render like `_export`; if Motion crashes, reopen its documents and render once more.
 
-    Motion 7.0 sometimes crashes in +[StompJob ExistenceStatus:] while it opens the export window,
-    mostly when exports follow each other closely.
+    `_export` avoids the known crash of the export window; this covers an export started by hand meanwhile.
     """
     before = status()
     try:
@@ -473,6 +472,10 @@ def _export(output, path, destination, frame, timeout, overwrite, save_only):
     titles = [destination] if destination else [
         "Save Current Frame",
         *_translations(FLEXO_STRINGS, "FFShareImageDestinationName")]
+    # When an export window opens at the moment the tool that encoded the previous export quits, macOS gives
+    # Motion 7.0 no answer about its own bundle identifier, and Motion crashes in +[StompJob ExistenceStatus:].
+    _wait(lambda: not call("transcoding")["transcoding"], timeout, "export_busy",
+          "Motion is still encoding another export")
     before = status()
     if before.get("dialogs"):
         raise AppError("dialog_open", f"Close Motion's dialog first: {_dialog_text(before)}")

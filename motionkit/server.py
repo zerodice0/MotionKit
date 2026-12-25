@@ -186,8 +186,8 @@ def motion_render(output: str, path: str | None = None, frame: str | None = None
                   overwrite: bool = False):
     """Render to `output`: the current (or given) frame as an image, or a movie with a named share destination.
 
-    To look at several moments use motion_preview: Motion can crash when single frames are exported in a row.
-    After such a crash the documents are reopened and the render is repeated once.
+    To look at several moments use motion_preview, which takes as long as a single frame.
+    If Motion crashes meanwhile, the documents are reopened and the render is repeated once.
     """
     workflow.flush(path)
     return app.export(output, path, destination, frame, overwrite=overwrite)

@@ -33,6 +33,7 @@ class ExportTests(unittest.TestCase):
         self.render_name = None
         self.crashes = 0
         self.crash_on_share_action = False
+        self.transcoding = 0
         self.menu_error = None
         self.events = []
         self.enterContext(patch.object(app, 'call', side_effect=self.motion))
@@ -52,7 +53,11 @@ class ExportTests(unittest.TestCase):
             if self.running:
                 state.update(documents=self.documents, dialogs=[{'kind': self.dialog}] if self.dialog else [])
             return state
+        if command == 'transcoding':
+            self.transcoding -= 1
+            return {'transcoding': self.transcoding >= 0}
         if command == 'menuPress':
+            self.assertLess(self.transcoding, 0, 'Motion crashes if the previous transcoder quits now')
             self.events.append(('share', options['document']))
             if self.menu_error is not None:
                 raise self.menu_error
@@ -137,6 +142,18 @@ class ExportTests(unittest.TestCase):
         self.assertIs(caught.exception, self.menu_error)
         self.assertEqual(self.events, [('share', str(self.target))])
         self.sleep.assert_not_called()
+
+    def test_waits_until_the_previous_transcoder_has_quit(self):
+        self.transcoding = 3
+        app.export(self.output, self.target, MOVIE_DESTINATION)
+        self.assertEqual(self.events, [('share', str(self.target))])
+
+    def test_previous_export_that_never_ends_is_reported(self):
+        self.transcoding = 10 ** 9
+        with self.assertRaises(app.AppError) as caught:
+            app.export(self.output, self.target, MOVIE_DESTINATION, timeout=0)
+        self.assertEqual(caught.exception.code, 'export_busy')
+        self.assertEqual(self.events, [])
 
     def test_render_preserves_share_action_by_default(self):
         result = app.export(self.output, self.target, MOVIE_DESTINATION)

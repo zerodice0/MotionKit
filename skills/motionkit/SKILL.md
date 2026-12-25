@@ -90,5 +90,6 @@ description: Apple Motion 프로젝트나 Final Cut Pro용 제목·효과·전�
 - **`live.pending` 또는 `rejected_by_motion`**: `live.pending`은 Motion이 아직 다시 읽는 중이라는 뜻입니다. 미리보기는 반영을 기다립니다. `rejected_by_motion`은 아직 반영되지 않은 편집이 되돌아갔다는 뜻입니다. `motion_inspect`와 `motion_params`로 현재 상태를 읽고 편집을 고칩니다.
 - **`op 0: …` 등**: 오류의 번호는 `ops`에서 실패한 작업의 0부터 시작하는 순서입니다. 레이어 ID, 항목 경로, 값의 단위와 범위를 다시 확인합니다.
 - **`no_movie_destination` 또는 `not_a_movie`**: `motion_destinations`에서 동영상 파일을 만드는 대상을 확인해 `motion_preview`의 `destination`에 정확한 이름을 지정합니다.
+- **`export_busy`**: Motion이 다른 내보내기를 아직 처리하고 있습니다. 끝난 뒤 다시 시도합니다.
 - **`motion_quit`**: 대상 경로를 알고 변경이 모두 저장돼 있으면 MotionKit이 문서를 다시 열고 내보내기를 한 번만 재시도합니다. 그래도 오류가 나면 `motion_status()`로 상태를 확인하고 저장되지 않은 변경이 있었는지 먼저 확인합니다.
 - **`no_accessibility_permission` 또는 `screen_recording_denied`**: Motion을 제어하려면 MotionKit을 실행하는 앱에 손쉬운 사용 권한이 필요합니다. 화면 기록은 `motion_screenshot`에만 필요합니다. 렌더 결과를 확인할 때는 화면 기록 권한이 필요 없는 `motion_preview`를 사용합니다.
