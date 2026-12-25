@@ -99,6 +99,47 @@ class DocumentTests(unittest.TestCase):
         doc.apply([op('clearKeyframes', node=31, param='position.x', value=9)])
         self.assertEqual(doc.get(31, 'position.x'), {'explicit': True, 'value': 9})
 
+    def test_eases_shape_the_way_to_the_next_key(self):
+        doc = self.doc
+
+        def tangents(axis='1'):
+            keys = elem(doc, 31).findall(f'.//parameter[@id="101"]/parameter[@id="{axis}"]/curve/keypoint')
+            return [[float(k.findtext(side + 'Tangent' + part, '0')) for side in ('input', 'output')
+                     for part in ('Time', 'Value')] for k in keys]
+
+        doc.apply([op('keyframes', node=31, param='position', keys=[
+            {'time': 0, 'value': [0, 100], 'interp': [.1, .8, .3, 1.2]}, {'time': 2, 'value': [10, 0], 'interp': 'linear'}])])
+        for axis, change in (('1', 10), ('2', -100)):
+            start, end = tangents(axis)
+            for actual, expected in zip(start[2:] + end[:2], (.2, .8 * change, -1.4, .2 * change)):
+                self.assertAlmostEqual(actual, expected)
+        # Only the arrival at an existing key changes; its value and what follows it stay.
+        doc.apply([op('keyframes', node=31, param='position.x', replace=False,
+                      keys=[{'time': 1, 'value': 4, 'interp': 'easeOut'}])])
+        self.assertEqual([(k['value'], k['interp']) for k in doc.get(31, 'position.x')['keyframes']],
+                         [(0, 'bezier'), (4, 'bezier'), (10, 'linear')])
+        self.assertAlmostEqual(tangents()[2][0], -.55)
+        self.assertAlmostEqual(tangents()[2][1], 0)
+        for interp in ('bounce', [.1, .2, .3], [-.1, 0, 1, 1], [0, 0, 1.1, 1], [0, 'a', 1, 1]):
+            with self.subTest(interp=interp), self.assertRaisesRegex(MotionError, 'interp'):
+                doc.apply([op('keyframes', node=31, param='position.x',
+                              keys=[{'time': 0, 'value': 0, 'interp': interp}, {'time': 1, 'value': 1}])])
+
+    def test_motion_blur_is_stored_for_exports_and_the_canvas(self):
+        doc = self.doc
+        for blur, stored in (({'samples': 16, 'shutterAngle': 180}, ('16', '0.5', '0', '1')),
+                             (False, ('16', '0.5', '1', '0')), (True, ('16', '0.5', '0', '1'))):
+            doc.apply([op('project', motionBlur=blur)])
+            root = xml(doc)
+            self.assertEqual((root.findtext('scene/sceneSettings/motionBlurSamples'),
+                              root.findtext('scene/sceneSettings/motionBlurDuration'),
+                              root.findtext('scene/exportSettings/motionBlurMode'),
+                              root.findtext('viewer[@subview="0"]/showMotionBlur')), stored)
+            self.assertEqual((len(root.findall('viewer')), len(root.findall('scene/exportSettings'))), (1, 1))
+        for blur in (1, {'samples': 0}, {'shutterAngle': 361}, {'angle': 180}):
+            with self.subTest(blur=blur), self.assertRaises(MotionError):
+                doc.apply([op('project', motionBlur=blur)])
+
     def test_vector_animation_and_restore_static_value(self):
         doc = self.doc
         doc.apply([op('set', node=31, param='position', value=[7, 8, 9]),

@@ -29,7 +29,7 @@ _OPS = {
     'move': ('node', 'parent index'),
     'copyFrom': ('source node parent', 'index name'),
     'import': ('file parent', 'index name audio'),
-    'project': ('', 'width height durationFrames background'),
+    'project': ('', 'width height durationFrames background motionBlur'),
     'publish': ('node param name', ''),
     'unpublish': ('node param', ''),
 }
@@ -282,11 +282,11 @@ class Document:
             keys = key_specs(op['keys'], self._fd)
             if is_vector:
                 count = len(vector(next(iter(keys.values()))[0], 'key value'))
-                if any(len(vector(value, 'key value')) != count for value, _ in keys.values()):
+                if any(len(vector(value, 'key value')) != count for value, *_ in keys.values()):
                     raise MotionError('Vector keyframes must have the same number of axes')
                 for index, axis in enumerate('xyz'[:count]):
                     elem, _, _, spec, units = self._channel(node, f'{param}.{axis}', create=True)
-                    edit_curve(elem, spec, units, {t: (v[index], c) for t, (v, c) in keys.items()}, replace, self._fd)
+                    edit_curve(elem, spec, units, {t: (v[index], *rest) for t, (v, *rest) in keys.items()}, replace, self._fd)
             else:
                 elem, _, _, spec, units = self._channel(node, param, create=True)
                 edit_curve(elem, spec, units, keys, replace, self._fd)
@@ -342,7 +342,7 @@ class Document:
 
     def _edit_project(self, op):
         if len(op) == 1:
-            raise MotionError('Provide width, height, durationFrames, or background')
+            raise MotionError('Provide width, height, durationFrames, background, or motionBlur')
         for key in ('width', 'height'):
             if key in op:
                 value = integer(op[key], key, 1)
@@ -360,10 +360,32 @@ class Document:
                 item.set(key, scalar(number(value, 'background', 0, 1)))
             if 'alpha' not in item.attrib:
                 item.set('alpha', '1')
+        if 'motionBlur' in op:
+            self._edit_motion_blur(op['motionBlur'])
         if 'durationFrames' in op:
             frames = integer(op['durationFrames'], 'durationFrames', 1)
             if frames != self._frames:
                 self._resize_project(frames)
+
+    def _edit_motion_blur(self, blur):
+        if isinstance(blur, dict):
+            fields(blur, (), ('samples', 'shutterAngle'))
+            if 'samples' in blur:
+                put(self._settings, 'motionBlurSamples', integer(blur['samples'], 'samples', 1, 256))
+            if 'shutterAngle' in blur:
+                angle = number(blur['shutterAngle'], 'shutterAngle', 1, 360)
+                put(self._settings, 'motionBlurDuration', scalar(angle / 360))
+            blur = True
+        enabled = bool_value(blur, 'motionBlur')
+        # Exports and Final Cut Pro follow the mode, Motion's canvas follows the viewer flag.
+        export = self._scene.find('exportSettings')
+        if export is None:
+            export = insert(self._scene, len(self._scene), Element('exportSettings'))
+        put(export, 'motionBlurMode', 0 if enabled else 1)
+        viewer = self._root.find('viewer[@subview="0"]')
+        if viewer is None:
+            viewer = insert(self._root, len(self._root), Element('viewer', subview='0'))
+        put(viewer, 'showMotionBlur', int(enabled))
 
     def _resize_project(self, frames):
         old_length, new_length = self._frames * self._fd, frames * self._fd

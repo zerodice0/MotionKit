@@ -1,9 +1,10 @@
 """Read and edit Motion scalar curves without snapping times."""
 
+import copy
 from fractions import Fraction
 from xml.etree.ElementTree import Element, SubElement
 
-from .params import current, input_value, output_value, scalar, writable, write_scalar
+from .params import current, input_value, number, output_value, scalar, writable, write_scalar
 from .xmlio import MotionError, insert, remove, touch
 
 
@@ -11,6 +12,14 @@ from .xmlio import MotionError, insert, remove, touch
 # curved tangents use the omitted code. Motion's UI has not confirmed this map.
 INTERPOLATIONS = {'constant': '0', 'linear': '1', 'bezier': None}
 _INTERP_NAME = {code: name for name, code in INTERPOLATIONS.items()}
+# Control points (x1, y1, x2, y2) of the curve from a key to the next one, as in CSS cubic-bezier().
+EASES = {
+    'easein': (.55, 0, 1, .45),
+    'easeout': (0, .55, .45, 1),
+    'easeinout': (.65, 0, .35, 1),
+    'snap': (.16, 1, .3, 1),
+    'overshoot': (.34, 1.56, .64, 1),
+}
 MISSING = object()
 
 
@@ -68,11 +77,22 @@ def _observed_interp(code):
 
 
 def _input_interp(interp):
-    if isinstance(interp, str) and interp.casefold() in INTERPOLATIONS:
-        return INTERPOLATIONS[interp.casefold()]
+    """Native code and control points of the segment after a key."""
+    if isinstance(interp, str):
+        name = interp.casefold()
+        if name in INTERPOLATIONS:
+            return INTERPOLATIONS[name], None
+        if name in EASES:
+            return None, EASES[name]
     if type(interp) is int and 0 <= interp < 2**31:
-        return str(interp)
-    raise MotionError('interp must be constant, linear, bezier, or a native code')
+        return str(interp), None
+    if isinstance(interp, (list, tuple)) and len(interp) == 4:
+        x1, y1, x2, y2 = (number(v, 'interp') for v in interp)
+        if not (0 <= x1 <= 1 and 0 <= x2 <= 1):
+            raise MotionError('interp x1 and x2 must be between 0 and 1')
+        return None, (x1, y1, x2, y2)
+    raise MotionError('interp must be constant, linear, bezier, easeIn, easeOut, easeInOut, snap, overshoot, '
+                      '[x1, y1, x2, y2], or a native code')
 
 
 def fields(op, required, optional=()):
@@ -132,8 +152,16 @@ def key_specs(keys, fd):
         if time in result:
             raise MotionError('Duplicate keyframe time')
         cmtime(time)
-        result[time] = (key['value'], _input_interp(key.get('interp', 'bezier')))
+        result[time] = (key['value'], *_input_interp(key.get('interp', 'bezier')))
     return result
+
+
+def _tangent(key, side, time, value):
+    for tag, number in ((f'{side}TangentTime', time), (f'{side}TangentValue', value)):
+        child = key.find(tag)
+        if child is None:
+            child = SubElement(key, tag)
+        child.text = scalar(float(number))
 
 
 def edit_curve(elem, spec, units, keys, replace, fd):
@@ -157,7 +185,7 @@ def edit_curve(elem, spec, units, keys, replace, fd):
     count = curve.find('numberOfKeypoints')
     if count is None:
         count = insert(curve, 0, Element('numberOfKeypoints'))
-    for time, (value, code) in keys.items():
+    for time, (value, code, _) in keys.items():
         key = Element('keypoint', {'flags': '128' if code is None else '0'})
         if code is not None:
             key.attrib = {'interpolation': code, **key.attrib}
@@ -174,6 +202,18 @@ def edit_curve(elem, spec, units, keys, replace, fd):
             SubElement(key, 'inputTangentValue').text = '0'
             SubElement(key, 'outputTangentTime').text = scalar(float(following / 3))
             SubElement(key, 'outputTangentValue').text = '0'
+    for i, time in enumerate(times[:-1]):
+        if time not in keys or (ease := keys[time][2]) is None:
+            continue
+        x1, y1, x2, y2 = ease
+        key, end = points[time], times[i + 1]
+        if end not in keys:
+            points[end] = copy.deepcopy(points[end])
+        following = points[end]
+        span = end - time
+        change = float(following.findtext('value')) - float(key.findtext('value'))
+        _tangent(key, 'output', x1 * span, y1 * change)
+        _tangent(following, 'input', (x2 - 1) * span, (y2 - 1) * change)
     index = next((i for i, child in enumerate(curve) if child.tag == 'keypoint'), len(curve))
     for key in reversed(old):
         remove(curve, key)

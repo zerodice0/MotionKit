@@ -30,11 +30,27 @@ description: Apple Motion 프로젝트나 Final Cut Pro용 제목·효과·전�
 [
   {"op":"text","node":31,"text":"새로운 시작"},
   {"op":"keyframes","node":31,"param":"position.x","keys":[
-    {"time":0,"value":-600,"interp":"linear"},
-    {"time":1,"value":0}
-  ]}
+    {"time":0,"value":-600,"interp":"easeOut"},
+    {"time":0.6,"value":0}
+  ]},
+  {"op":"project","motionBlur":true}
 ]
 ```
+
+`interp`는 그 키에서 다음 키까지의 움직임을 정합니다. 마지막 키의 `interp`는 결과에 영향을 주지 않습니다.
+
+| 값 | 움직임 | 쓰는 곳 |
+|---|---|---|
+| `easeOut` | 빠르게 나와 부드럽게 멈춤 | 등장 |
+| `snap` | `easeOut`보다 더 빠르게 나와 길게 멈춤 | 강조하는 등장 |
+| `overshoot` | 목표값을 10%쯤 지나쳤다가 돌아옴 | 튕기는 등장, 크기 변화 |
+| `easeIn` | 천천히 시작해 빨라짐 | 퇴장 |
+| `easeInOut`, `bezier`(기본값) | 양끝이 느림 | 화면 안에서 옮기기 |
+| `linear` | 일정한 속도 | 회전, 진행 막대 |
+| `constant` | 다음 키까지 값을 유지 | 깜박임, 순간 전환 |
+| `[x1,y1,x2,y2]` | CSS `cubic-bezier`와 같은 곡선 | 직접 정할 때 |
+
+등장과 퇴장은 0.3~0.7초로 잡습니다. 2~4프레임짜리 직선 이동은 투박해 보입니다. 불투명도에는 1을 넘는 `overshoot`를 쓰지 않습니다. `motionBlur`는 문서에 저장되며, 세기는 `{"samples":16,"shutterAngle":180}`처럼 정합니다. 각도가 클수록 많이 흐려집니다.
 
 ### 사진이나 영상을 가져와 화면에 맞추기
 
@@ -65,6 +81,24 @@ description: Apple Motion 프로젝트나 Final Cut Pro용 제목·효과·전�
   {"op":"copyFrom","source":"tests/fixtures/donors.moti","node":73,"parent":31}
 ]
 ```
+
+### 파티클, 리플리케이터, 카메라, 조명 만들기
+
+새로 만드는 일은 Motion의 Object 메뉴에 맡기고, 값은 `motion_edit`로 고칩니다.
+
+1. 파티클과 리플리케이터는 재료가 될 레이어를 `motion_select(path=문서, name="Star")`로 고릅니다. 이름이 같은 행이 둘 이상이면 `index`를 씁니다.
+2. `motion_menu(path=["Object","Make Particles"], document=문서)`를 실행합니다. 리플리케이터는 `Replicate`, 카메라는 `New Camera`, 조명은 `New Light`입니다. 카메라나 조명을 처음 넣을 때 레이어를 3D로 바꿀지 묻는 창이 뜨면 `motion_dialog(button="Switch to 3D")`로 답합니다.
+3. `motion_save(path=문서)`로 저장하고 `motion_inspect`로 새 노드의 ID를 확인한 뒤 값을 고칩니다.
+
+```json
+[
+  {"op":"set","node":52,"param":"Object/Birth Rate","value":8},
+  {"op":"set","node":52,"param":"Object/Speed","value":700},
+  {"op":"set","node":52,"param":"Object/Life","value":1.5}
+]
+```
+
+개수, 속도, 수명, 크기처럼 입자 하나하나의 값은 `emitter` 안의 `particleCell`에 있습니다. 리플리케이터의 열과 행은 `replicator`의 `Object/Shape Parameters/Columns`와 `Rows`에, 복제본의 크기는 `replicatorCell`의 `Object/Scale`에 있습니다. 조명의 밝기는 `light`의 `Object/Intensity`입니다. 같은 이름의 항목이 여럿이라는 오류가 나면 `motion_params`에 나온 ID 경로를 씁니다.
 
 ### 문서에 기록되지 않은 기본값 바꾸기
 

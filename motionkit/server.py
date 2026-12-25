@@ -95,7 +95,10 @@ def motion_edit(path: str, ops: list[dict], dry_run: bool = False, save_first: b
     opacity 0..1, anchor, crop.left, blendMode) or a path of names or ids such as Properties/Transform/Position/X.
     ops:
       {"op":"set","node":..,"param":..,"value":..}
-      {"op":"keyframes","node":..,"param":..,"keys":[{"time":0.5 | "frame":15,"value":..,"interp":"bezier|linear|constant"}],"replace":true}
+      {"op":"keyframes","node":..,"param":..,"keys":[{"time":0.5 | "frame":15,"value":..,"interp":..}],"replace":true}
+        interp shapes the way to the next key: easeOut (fast, then settles), easeIn, easeInOut, snap (strong easeOut),
+        overshoot (passes the value and returns), [x1,y1,x2,y2] as in CSS cubic-bezier, linear, constant, or
+        bezier (default; slow at both ends). Entrances look best with easeOut, snap or overshoot over 0.3-0.7 s.
       {"op":"clearKeyframes","node":..,"param":..,"value":..}
       {"op":"text","node":..,"text":..}
       {"op":"style","node":..,"font":..,"size":..,"color":[r,g,b,a]}
@@ -108,7 +111,8 @@ def motion_edit(path: str, ops: list[dict], dry_run: bool = False, save_first: b
         The sound of a video becomes a track; the result's audio is its node, with Object/Level (1 = 100%), Pan and Mute.
         The track follows timing, duplicate and delete of the layer. "audio":false leaves the sound out.
         index: 0 is the front (default); copyFrom without index goes behind the other layers.
-      {"op":"project","width":..,"height":..,"durationFrames":..,"background":[r,g,b,a]}
+      {"op":"project","width":..,"height":..,"durationFrames":..,"background":[r,g,b,a],
+        "motionBlur":true | false | {"samples":16,"shutterAngle":180}}  blurs moving layers in renders and in Final Cut Pro
       {"op":"publish","node":..,"param":..,"name":..}  {"op":"unpublish","node":..,"param":..}
     save_first saves unsaved changes made in Motion before editing; without it such a document is refused.
     """
@@ -137,7 +141,10 @@ def motion_create(source: str, destination: str, ops: list[dict] | None = None, 
 
 @tool
 def motion_find_donors(kind: str, name: str | None = None, limit: int = 50):
-    """Find filters, behaviors, shapes and other nodes in the installed templates, for use with copyFrom."""
+    """Find nodes in the installed templates, for use with copyFrom.
+
+    kind: filter, behavior, shape, text, generator, emitter, replicator, camera, light, mask, layer and so on.
+    """
     return find_donors(kind, name, limit=limit)
 
 

@@ -7,10 +7,15 @@ from .graph import FACTORY_TYPES, _DYNAMIC_ATTRS, _PARAM_REFS, _numeric, _parame
 from .params import ChannelSpec, channels
 
 
+_TEMPLATE_TYPES = {'generator', 'emitter', 'particleCell', 'replicator', 'replicatorCell', 'camera', 'light'}
+# Flag bits that vary between otherwise identical channels of the installed templates, with or without a value.
+_VARYING_FLAGS = 1 | 1 << 24 | 1 << 32
+
+
 def identity(node, factory_uuid):
     uuid = node.get('pluginUUID') or factory_uuid
     if not uuid or (node.tag not in {'filter', 'behavior'} and not (
-            node.tag == 'scenenode' and (node.get('pluginUUID') or FACTORY_TYPES.get(uuid) == 'generator'))):
+            node.tag == 'scenenode' and (node.get('pluginUUID') or FACTORY_TYPES.get(uuid) in _TEMPLATE_TYPES))):
         return None
     return uuid.casefold(), node.get('pluginVersion')
 
@@ -137,4 +142,6 @@ class TemplateParams:
 
         best = max(map(score, samples))
         values = {row[2][ident][0] for row in samples if score(row) == best}
-        return next(iter(values)) if len(values) == 1 else None
+        if len({int(value) & ~_VARYING_FLAGS for value in values}) != 1:
+            return None
+        return min(values, key=int)

@@ -32,8 +32,14 @@ FACTORY_TYPES = {
     '036c5baf38d311d9979d000a95af90f2': 'generator',
     'bee744aa45d511d89801000a95af90f2': 'generator',
     '84414060b0fd11d99bb5000a957d5fce': 'clone',
-    'caf198bdb7c34dccb8af6ebb4f382ae3': 'emitter',
-    'dab733bb21ab47e08874d786d2fdddc9': 'particleCell',
+    'eb05a238b3c511d7a70f00039366fb58': 'emitter',
+    '8b8df2b5b33d11d7ab8900039366fb58': 'particleCell',
+    'caf198bdb7c34dccb8af6ebb4f382ae3': 'replicator',
+    'dab733bb21ab47e08874d786d2fdddc9': 'replicatorCell',
+    '43c1dc5a125c11d9a1d4000a95b0025a': 'replicator',
+    'd14bf2ee2e9411d99824000a95b0025a': 'replicatorCell',
+    'de1a9415beb34e5fb0964d1528bef14a': 'camera',
+    'c8607b294c0446cea658e7c290b295f5': 'light',
 }
 
 _CONTAINERS = {

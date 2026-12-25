@@ -88,6 +88,25 @@ class TemplateDefaultTests(unittest.TestCase):
         self.assertEqual(color[1].find('curve').get('default'), '0')
         self.assertEqual(doc.info()['published'], [{'object': '1', 'channel': './2/90/9', 'name': 'Blue Control'}])
 
+    def test_new_particles_replicators_cameras_and_lights_can_be_adjusted(self):
+        for kind, uuid in (('emitter', 'eb05a238b3c511d7a70f00039366fb58'),
+                           ('particleCell', '8b8df2b5b33d11d7ab8900039366fb58'),
+                           ('replicator', 'caf198bdb7c34dccb8af6ebb4f382ae3'),
+                           ('replicatorCell', 'dab733bb21ab47e08874d786d2fdddc9'),
+                           ('camera', 'de1a9415beb34e5fb0964d1528bef14a'),
+                           ('light', 'c8607b294c0446cea658e7c290b295f5')):
+            with self.subTest(kind=kind):
+                self.template(kind, f'<scenenode id="10" name="{kind}" factoryID="7"><parameter id="2" name="Object" '
+                              'flags="12"><parameter id="101" name="Amount" flags="16" default="30" value="4"/>'
+                              '</parameter></scenenode>', uuid)
+                doc = self.document('<scenenode id="1" name="New" factoryID="8"/>', uuid)
+                self.assertEqual(doc.tree()[0]['type'], kind)
+                self.assertEqual(doc.get('New', 'Object/Amount'), {'explicit': False, 'value': 30})
+                doc.apply([{'op': 'set', 'node': 'New', 'param': 'Object/Amount', 'value': 80}])
+                self.assertEqual(self.channel(doc, '2/101').attrib,
+                                 {'name': 'Amount', 'id': '101', 'flags': '16', 'default': '30', 'value': '80'})
+                self.assertEqual([row['name'] for row in donors.find_donors(kind)], [kind])
+
     def test_conflicting_defaults_remain_unknown_and_are_writable(self):
         for name, amount in [('a', '4'), ('b', '6')]:
             self.template(name, '<filter id="10" name="Blur" pluginUUID="blur" pluginVersion="2">'
@@ -131,6 +150,15 @@ class TemplateDefaultTests(unittest.TestCase):
         self.assertEqual(newer.get('1', '99'), {'explicit': False, 'value': 3})
         with self.assertRaisesRegex(MotionError, 'Unknown parameter'):
             newer.get('1', 'Factor')
+
+    def test_flags_that_differ_only_in_varying_bits_do_not_conflict(self):
+        base = 0x200000010
+        for name, flags in (('a', base | 1 << 24), ('b', base | 1 << 24 | 1 << 32 | 1), ('c', base)):
+            self.template(name, '<filter id="10" name="Blur" pluginUUID="blur">'
+                          f'<parameter id="1" name="Amount" flags="{flags}" default="3"/></filter>')
+        doc = self.document('<filter id="1" name="Blur" pluginUUID="blur"/>')
+        doc.apply([{'op': 'set', 'node': '1', 'param': 'Amount', 'value': 9}])
+        self.assertEqual(self.channel(doc, '1').get('flags'), str(base))
 
     def test_flag_variants_require_matching_context_and_rollback_on_ties(self):
         for name, sibling, flags in (('a', '16', '32'), ('b', '48', '64')):

@@ -26,7 +26,7 @@ DEFAULT_ROOTS = (
 )
 
 
-_VERSION = 3
+_VERSION = 4
 _TYPES = {value.casefold() for value in (*NODE_TAGS, *FACTORY_TYPES.values())}
 _ALIASES = {value + 's': value for value in _TYPES} | {'linkbehavior': 'link', 'rigbehaviors': 'rigbehavior'}
 _INDEXES = {}
