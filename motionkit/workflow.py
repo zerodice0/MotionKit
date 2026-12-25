@@ -1,11 +1,15 @@
 """Edits a document file and shows the result in Motion when it is open there."""
 
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
+import tempfile
 from threading import Condition, Lock, Thread
 
 from . import app, history
+from .document import Document, MotionError
+from .params import integer, number
 
 
 class _State:
@@ -250,3 +254,44 @@ def create(source, destination, ops=(), show=False):
     if show:
         result["live"] = app.open_document(Path(destination))
     return result
+
+
+def preview(path, output, times=None, width=None, destination=None):
+    """Render once and lay out the moments at `times` (seconds) as one labelled PNG."""
+    path, output = _path(path), Path(output).expanduser().absolute()
+    if output.suffix.lower() != ".png":
+        raise MotionError("The preview is a PNG file")
+    if not output.parent.is_dir():
+        raise app.AppError("not_found", f"No such folder: {output.parent}")
+    flush(path)
+    info = Document.load(path).info()
+    rate, length = info["frameRate"], info["durationSeconds"]
+    frames = range(info["durationFrames"])
+    if times is None:
+        count = min(9, len(frames))
+        indices = [round(frames[-1] * i / max(count - 1, 1)) for i in range(count)]
+        times = [i / rate for i in indices]
+    else:
+        if not isinstance(times, (list, tuple)) or not 0 < len(times) <= 36:
+            raise MotionError("times must list 1 to 36 moments in seconds")
+        indices = []
+        for time in times:
+            if not number(time, "time", 0) < length:
+                raise MotionError(f"time {time} is outside the project (duration {length:.3f} s)")
+            indices.append(bisect_right(frames, time, key=lambda index: index / rate) - 1)
+    columns = min(3, len(times))
+    if width is None:
+        width = 1920 // columns
+    integer(width, "width", 64, 3840)
+    app.open_document(path)
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".motionkit-preview-") as temp:
+        temp = Path(temp)
+        rendered = app.export(temp / "movie", path, destination or app.movie_destination(path), save_only=True)
+        sheet = temp / "sheet.png"
+        # Sample the center of each frame to avoid rounding across a frame boundary.
+        app.call("sheet", timeout=300, path=rendered["path"], output=str(sheet), columns=columns, width=width,
+                 cells=[{"time": (index + 0.5) / rate, "label": f"{time:.2f} s"}
+                        for index, time in zip(indices, times)])
+        sheet.replace(output)
+    return {"path": str(output), "times": [round(t, 3) for t in times],
+            **({"motionRestarted": True} if rendered.get("motionRestarted") else {})}

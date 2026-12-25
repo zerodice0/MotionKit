@@ -13,6 +13,13 @@ def _json(text):
     return json.loads(sys.stdin.read() if text == "-" else Path(text[1:]).read_text() if text.startswith("@") else text)
 
 
+def _times(text):
+    try:
+        return [float(part) for part in text.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected comma-separated seconds, such as 0,0.5,2") from None
+
+
 def _parser():
     parser = argparse.ArgumentParser(prog="motionkit")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -42,6 +49,9 @@ def _parser():
     add("close", "close an open document", path)
     add("render", "render a frame or, with --destination, a movie", path, (["output"], {}), (["--frame"], {}),
         (["--destination"], {}), (["--overwrite"], {"action": "store_true"}))
+    add("preview", "render once and show several moments in one PNG", path, (["output"], {}),
+        (["--times"], {"type": _times, "help": "seconds, such as 0,0.5,2"}), (["--width"], {"type": int}),
+        (["--destination"], {}))
     return parser
 
 
@@ -63,6 +73,7 @@ def run(args):
         case "save": return app.save(args.path, args.upgrade)
         case "reload": return app.reload(args.path)
         case "close": return app.close(args.path)
+        case "preview": return workflow.preview(args.path, args.output, args.times, args.width, args.destination)
         case "render": return app.export(args.output, args.path, args.destination, args.frame, overwrite=args.overwrite)
 
 

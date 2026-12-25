@@ -13,6 +13,7 @@ from typing import NamedTuple
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
+from .defaults import TemplateParams, collect_channels, identity
 from .document import KINDS
 from .graph import FACTORY_TYPES, NODE_TAGS, plugin
 from .params import integer
@@ -25,7 +26,7 @@ DEFAULT_ROOTS = (
 )
 
 
-_VERSION = 1
+_VERSION = 3
 _TYPES = {value.casefold() for value in (*NODE_TAGS, *FACTORY_TYPES.values())}
 _ALIASES = {value + 's': value for value in _TYPES} | {'linkbehavior': 'link', 'rigbehaviors': 'rigbehavior'}
 _INDEXES = {}
@@ -49,11 +50,14 @@ class _Node(NamedTuple):
 
 
 class _Index:
-    def __init__(self, stamp, files, groups, archive=None):
+    def __init__(self, stamp, files, groups, parameters, archive=None):
         self.stamp = stamp
         self.files = files
         self.groups = groups
+        self.parameters = parameters
         self.archive = archive
+        self.compiled = {}
+        self.token = object()
 
     def rows(self, group):
         rows = self.groups[group]
@@ -70,12 +74,29 @@ class _Index:
             except _CACHE_ERRORS as error:
                 raise _DamagedIndex from error
             self.groups[group] = rows
-            if all(rows is not None for rows in self.groups.values()):
-                self.close()
+            self.close_if_loaded()
         return rows
 
     def matching_groups(self, kind):
         return [self.rows(group) for group in self.groups if kind in group]
+
+    def parameter_rows(self, key):
+        rows = self.parameters.get(key, ())
+        if rows is None:
+            try:
+                rows = _read_json(self.archive, _parameter_member(key))
+                if any(type(file) is not int or not 0 <= file < len(self.files) or not isinstance(version, str)
+                       for file, version, _ in rows):
+                    raise ValueError('invalid parameter sample')
+            except _CACHE_ERRORS as error:
+                raise _DamagedIndex from error
+            self.parameters[key] = rows
+            self.close_if_loaded()
+        return rows
+
+    def close_if_loaded(self):
+        if None not in self.groups.values() and None not in self.parameters.values():
+            self.close()
 
     def close(self):
         if self.archive is not None:
@@ -85,6 +106,10 @@ class _Index:
 
 def _member(group):
     return '-'.join(group) + '.json'
+
+
+def _parameter_member(key):
+    return 'parameters-' + sha256(json.dumps(key).encode()).hexdigest() + '.json'
 
 
 def _bundle_stamp(base, resolved):
@@ -132,25 +157,35 @@ def _parse_template(path):
     try:
         root = ET.parse(path).getroot()
     except (ET.ParseError, OSError):
-        return
+        return (), {}
     if root.tag != 'ozml':
-        return
-    factories = {factory.get('id'): factory.get('uuid', '').casefold() for factory in root.findall('factory')}
-    for node in root.iter():
-        ident = node.get('id')
-        if node.tag not in NODE_TAGS or ident is None:
-            continue
+        return (), {}
+    factories = {factory.get('id'): factory for factory in root.findall('factory')}
+    uuids = {ident: factory.get('uuid', '').casefold() for ident, factory in factories.items()}
+    nodes = [(node, node.get('id')) for node in root.iter() if node.tag in NODE_TAGS and node.get('id') is not None]
+    known_ids = {ident for _, ident in nodes}
+    published = defaultdict(set)
+    for target in root.findall('scene/publishSettings/target'):
+        path = tuple(target.get('channel', '').removeprefix('./').split('/'))
+        published[target.get('object')].add(path)
+    rows, samples = [], defaultdict(dict)
+    for node, ident in nodes:
         uuid = node.get('pluginUUID', '')
+        factory = uuids.get(node.get('factoryID'))
         fallback = 'generator' if node.tag == 'scenenode' and uuid else node.tag
-        node_type = FACTORY_TYPES.get(factories.get(node.get('factoryID')), fallback)
+        node_type = FACTORY_TYPES.get(factory, fallback)
         label, effect = node.get('name', ''), plugin(node)
-        yield (node_type.casefold(), node.tag.casefold()), _Node(
-            ident, label, node_type, effect, label.casefold(), (effect or '').casefold(), uuid.casefold(),
-            node.findtext('enabled') != '0')
+        row = _Node(ident, label, node_type, effect, label.casefold(), (effect or '').casefold(), uuid.casefold(),
+                    node.findtext('enabled') != '0')
+        rows.append(((node_type.casefold(), node.tag.casefold()), row))
+        if (key := identity(node, factory)) is not None:
+            if sample := collect_channels(node, node_type, known_ids, factories, published.get(ident, ())):
+                samples[key][sample] = None
+    return rows, {key: [(root.get('version', ''), row) for row in rows] for key, rows in samples.items()}
 
 
 def _build(stamp, files, previous=None):
-    groups = defaultdict(list)
+    groups, parameters = defaultdict(list), defaultdict(list)
     unchanged = {}
     if previous is not None:
         current = {path: (index, stat) for index, (path, stat) in enumerate(files)}
@@ -162,15 +197,24 @@ def _build(stamp, files, previous=None):
                 for file, order, node in previous.rows(group):
                     if (position := unchanged.get(file)) is not None:
                         groups[group].append((position, order, node))
+            for key in previous.parameters:
+                for file, version, sample in previous.parameter_rows(key):
+                    if (position := unchanged.get(file)) is not None:
+                        parameters[key].append((position, version, sample))
     retained = set(unchanged.values())
     for file, (path, _) in enumerate(files):
         if file not in retained:
-            for order, (group, node) in enumerate(_parse_template(path)):
+            rows, samples = _parse_template(path)
+            for order, (group, node) in enumerate(rows):
                 groups[group].append((file, order, node))
+            for key, channels in samples.items():
+                parameters[key].extend((file, version, sample) for version, sample in channels)
     if unchanged:
         for rows in groups.values():
             rows.sort()
-    return _Index(stamp, files, groups)
+        for rows in parameters.values():
+            rows.sort(key=lambda row: row[0])
+    return _Index(stamp, files, groups, parameters)
 
 
 def _read_json(archive, name):
@@ -181,16 +225,15 @@ def _load(path, stamp):
     archive = None
     try:
         archive = ZipFile(path)
-        version, saved_stamp, files, groups = _read_json(archive, 'index.json')
+        version, saved_stamp, files, groups, parameters = _read_json(archive, 'index.json')
         if version == _VERSION and saved_stamp == stamp:
             if not isinstance(files, list) or any(not isinstance(file, str) for file, _ in files):
                 raise ValueError('invalid template list')
             groups = dict.fromkeys(map(tuple, groups))
             if any(len(group) != 2 or any(kind not in _TYPES for kind in group) for group in groups):
                 raise ValueError('invalid node groups')
-            index = _Index(stamp, files, groups, archive)
-            if not groups:
-                index.close()
+            index = _Index(stamp, files, groups, dict.fromkeys(map(tuple, parameters)), archive)
+            index.close_if_loaded()
             return index
     except _CACHE_ERRORS:
         pass
@@ -206,12 +249,15 @@ def _save(path, index):
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
             temp = Path(file.name)
             with ZipFile(file, 'w', ZIP_DEFLATED) as archive:
-                archive.writestr('index.json', json.dumps([_VERSION, index.stamp, index.files, list(index.groups)]))
+                archive.writestr('index.json', json.dumps([_VERSION, index.stamp, index.files,
+                                                          list(index.groups), list(index.parameters)]))
                 for group, rows in index.groups.items():
                     strings = {}
                     packed = [[file, order, *(strings.setdefault(value, len(strings)) for value in node[:-1]),
                                node.enabled] for file, order, node in rows]
                     archive.writestr(_member(group), json.dumps([list(strings), packed], separators=(',', ':')))
+                for key, rows in index.parameters.items():
+                    archive.writestr(_parameter_member(key), json.dumps(rows, separators=(',', ':')))
         temp.replace(path)
         temp = None
     except OSError:
@@ -224,7 +270,11 @@ def _save(path, index):
                 pass
 
 
-def _root_index(base, cache, kind):
+def _cache_path():
+    return Path(os.environ.get('MOTIONKIT_CACHE') or Path.home() / 'Library' / 'Caches' / 'MotionKit').expanduser()
+
+
+def _root_index(base, cache, select):
     resolved = base.resolve()
     key = sha256(os.fsencode(resolved)).hexdigest()
     path = cache / ('donors-' + key + '.zip')
@@ -239,9 +289,9 @@ def _root_index(base, cache, kind):
         previous = _load(path, stamp)
     try:
         if previous is not None and (files is None or files == previous.files):
-            matches = previous.matching_groups(kind)
+            matches = select(previous)
             _INDEXES[path] = previous
-            return previous.files, matches
+            return previous, matches
         index = _build(stamp, files if files is not None else _templates(base, stat_files=False), previous)
     except _DamagedIndex:
         _INDEXES.pop(path, None)
@@ -252,7 +302,30 @@ def _root_index(base, cache, kind):
         previous.close()
     _INDEXES[path] = index
     _save(path, index)
-    return index.files, index.matching_groups(kind)
+    return index, select(index)
+
+
+def parameter_defaults(node, factory_uuid):
+    key = identity(node, factory_uuid)
+    if key is None:
+        return None
+    cache = _cache_path()
+    indexes = []
+    with _LOCK:
+        for base in DEFAULT_ROOTS:
+            if base.exists():
+                index, rows = _root_index(base, cache, lambda index: index.parameter_rows(key))
+                if rows:
+                    indexes.append(index)
+        if not indexes:
+            return None
+        compiled = indexes[0].compiled
+        tokens = tuple(index.token for index in indexes)
+        previous = compiled.get(key)
+        if previous is None or previous[0] != tokens:
+            samples = ((version, sample) for index in indexes for _, version, sample in index.parameter_rows(key))
+            previous = compiled[key] = (tokens, TemplateParams(samples))
+        return previous[1]
 
 
 def find_donors(kind, name=None, roots=None, limit=50) -> list[dict]:
@@ -272,12 +345,13 @@ def find_donors(kind, name=None, roots=None, limit=50) -> list[dict]:
         roots = DEFAULT_ROOTS
     elif isinstance(roots, (str, os.PathLike)):
         roots = (roots,)
-    cache = Path(os.environ.get('MOTIONKIT_CACHE') or Path.home() / 'Library' / 'Caches' / 'MotionKit').expanduser()
+    cache = _cache_path()
     result, seen = [], set()
     for base in roots:
         base = Path(base).expanduser()
         with _LOCK:
-            files, groups = _root_index(base, cache, kind)
+            index, groups = _root_index(base, cache, lambda index: index.matching_groups(kind))
+        files = index.files
         # Groups are partitioned by type and tag; file and node positions restore traversal order.
         rows = groups[0] if len(groups) == 1 else merge(*groups)
         for file, _, node in rows:

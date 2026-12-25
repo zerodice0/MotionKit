@@ -103,6 +103,9 @@ def motion_edit(path: str, ops: list[dict], dry_run: bool = False, save_first: b
       {"op":"rename","node":..,"name":..}  {"op":"enable","node":..,"enabled":false}
       {"op":"duplicate","node":..,"name":..}  {"op":"delete","node":..}  {"op":"move","node":..,"parent":..,"index":..}
       {"op":"copyFrom","source":file,"node":..,"parent":..}  copies a layer, filter, behavior or shape from another document
+      {"op":"import","file":photo or video,"parent":layer,"name":..}  copies the file to Media/ beside the document and
+        adds it centered at full size; the result has width and height, so set scale to fit. Sound is not imported.
+        index: 0 is the front (default); copyFrom without index goes behind the other layers.
       {"op":"project","width":..,"height":..,"durationFrames":..,"background":[r,g,b,a]}
       {"op":"publish","node":..,"param":..,"name":..}  {"op":"unpublish","node":..,"param":..}
     save_first saves unsaved changes made in Motion before editing; without it such a document is refused.
@@ -181,9 +184,26 @@ def motion_dialog(button: str | None = None, value: str | None = None, field: in
 @tool
 def motion_render(output: str, path: str | None = None, frame: str | None = None, destination: str | None = None,
                   overwrite: bool = False):
-    """Render to `output`: the current (or given) frame as an image, or a movie with a named share destination."""
+    """Render to `output`: the current (or given) frame as an image, or a movie with a named share destination.
+
+    To look at several moments use motion_preview: Motion can crash when single frames are exported in a row.
+    After such a crash the documents are reopened and the render is repeated once.
+    """
     workflow.flush(path)
     return app.export(output, path, destination, frame, overwrite=overwrite)
+
+
+@tool
+def motion_preview(path: str, output: str, times: list[float] | None = None, width: int | None = None,
+                   destination: str | None = None):
+    """See the result: render once, save the moments at `times` (seconds) as one PNG and return it.
+
+    Use this after edits to check layout and motion. Without times: nine moments across the project.
+    Several moments cost the same as one. A checkerboard marks transparent areas. width: pixels per moment
+    (default fits 1920 in total); for detail, pass one time. Opens the document in Motion if needed.
+    destination: a share destination that exports a movie, only if the standard one was removed.
+    """
+    return Image(path=workflow.preview(path, output, times, width, destination)["path"])
 
 
 @tool
@@ -195,6 +215,6 @@ def motion_destinations(path: str | None = None):
 
 @tool
 def motion_screenshot(output: str, path: str | None = None):
-    """Capture the document window as an image file and return it."""
+    """Capture the document window as it is on screen. Needs Screen Recording permission; motion_preview does not."""
     workflow.flush(path)
     return Image(path=app.screenshot(output, path)["path"])

@@ -23,6 +23,8 @@ HELPER = ROOT / "build" / "motion-ax"
 MOTION = Path("/Applications/Motion.app")
 SHARE_FOLDER_KEY = "FFShareLastCurrentDirectory"
 
+FLEXO_STRINGS = "Frameworks/Flexo.framework/Versions/A/Resources/*.lproj/FFLocalizable.strings"
+
 # Item ids in Motion's MainMenu.strings, with the English title from the base nib.
 COMMANDS = {
     "save": ("75", "Save"),
@@ -360,10 +362,13 @@ def screenshot(output, path=None):
     """Capture the document window as it is on screen (no rendering)."""
     output = Path(output).expanduser()
     window = call("window", document=path and _absolute(path))
+    if not window["canCapture"]:
+        raise AppError("screen_recording_denied", "Allow Screen Recording for the app that runs MotionKit in System "
+                       "Settings, then restart that app. motion_preview needs no permission")
     done = subprocess.run(["/usr/sbin/screencapture", "-x", "-o", f"-l{window['number']}", str(output)],
                           capture_output=True, text=True)
     if done.returncode or not output.exists():
-        raise AppError("capture_failed", done.stderr.strip() or "Allow Screen Recording for the host app")
+        raise AppError("capture_failed", done.stderr.strip() or "The window could not be captured")
     return {"path": str(output.resolve()), "width": window["width"], "height": window["height"]}
 
 
@@ -378,6 +383,20 @@ def destinations(path=None):
     return [item["path"][-1].rstrip("…. ") for item in menu("shareTo", path)]
 
 
+def movie_destination(path=None):
+    """The share destination that Motion ships for exporting a movie file."""
+    names = destinations(path)
+    known = {"Export Movie", *_translations(FLEXO_STRINGS, "FFShareExportMediaDestinationPreferencesName")}
+    for name in names:
+        if name in known:
+            return name
+    # The default destination carries a localized suffix such as " (default)".
+    for name in names:
+        if any(name.startswith(base) and name[len(base):].lstrip().startswith(("(", "（")) for base in known):
+            return name
+    raise AppError("no_movie_destination", f"Name the destination that exports a movie: {', '.join(names)}")
+
+
 def _size(path):
     if path.is_dir():
         files = [f for f in path.rglob("*") if f.is_file()]
@@ -386,11 +405,58 @@ def _size(path):
 
 
 def _is_writing(path):
-    return subprocess.run(["/usr/sbin/lsof", "-t", "+D" if path.is_dir() else "--", str(path)],
-                          capture_output=True).returncode == 0
+    """Whether a process has the file open for writing; a player that opened the result only reads it."""
+    listed = subprocess.run(["/usr/sbin/lsof", "-Fa", "+D" if path.is_dir() else "--", str(path)],
+                            capture_output=True, text=True).stdout.splitlines()
+    return "aw" in listed or "au" in listed
 
 
-def export(output, path=None, destination=None, frame=None, timeout=900, overwrite=False):
+def _share_status():
+    state = status()
+    if not state["running"]:
+        raise AppError("motion_quit", "Motion quit while exporting")
+    return state
+
+
+def _quit_during(error):
+    """Whether Motion is gone; Accessibility may report the crash as a missing window or button."""
+    return error.code == "motion_quit" or not status()["running"]
+
+
+def export(output, path=None, destination=None, frame=None, timeout=900, overwrite=False, save_only=False):
+    """Render like `_export`; if Motion crashes, reopen its documents and render once more.
+
+    Motion 7.0 sometimes crashes in +[StompJob ExistenceStatus:] while it opens the export window,
+    mostly when exports follow each other closely.
+    """
+    before = status()
+    try:
+        return _export(output, path, destination, frame, timeout, overwrite, save_only)
+    except AppError as error:
+        if not before["running"] or not _quit_during(error):
+            raise
+        documents = before.get("documents", [])
+        lost = [d["title"] for d in documents if d["edited"]]
+        if lost:
+            raise AppError("motion_quit", f"Motion quit while exporting; unsaved changes in: {', '.join(lost)}") from error
+        if path is None:
+            active = documents[0] if len(documents) == 1 else next((d for d in documents if d["main"]), {})
+            path = active.get("path")
+        if path is None or not Path(target := _absolute(path)).is_file():
+            raise AppError("motion_quit", "Motion quit while exporting; the target file could not be located") from error
+    try:
+        for document in documents:
+            if (other := document.get("path")) and _absolute(other) != target and Path(other).is_file():
+                open_document(other)
+        open_document(target)
+        return {**_export(output, target, destination, frame, timeout, overwrite, save_only), "motionRestarted": True}
+    except AppError as error:
+        if _quit_during(error):
+            raise AppError("motion_quit", "Motion quit twice while exporting this document") from error
+        raise
+
+
+def _export(output, path, destination, frame, timeout, overwrite, save_only):
     """Render with a share destination (default: Save Current Frame) and move the result to `output`.
 
     The save panel accepts only a name, so Motion writes a uniquely named file
@@ -406,30 +472,32 @@ def export(output, path=None, destination=None, frame=None, timeout=900, overwri
         playhead(path, frame)
     titles = [destination] if destination else [
         "Save Current Frame",
-        *_translations("Frameworks/Flexo.framework/Versions/A/Resources/*.lproj/FFLocalizable.strings",
-                       "FFShareImageDestinationName")]
+        *_translations(FLEXO_STRINGS, "FFShareImageDestinationName")]
     before = status()
     if before.get("dialogs"):
         raise AppError("dialog_open", f"Close Motion's dialog first: {_dialog_text(before)}")
     call("menuPress", titles=titles, document=path and _absolute(path))
     name = f"motionkit-{uuid.uuid4().hex[:12]}"
     try:
-        _wait(lambda: status().get("dialogs"), 20, "export_failed", "Motion did not show the export window")
+        _wait(lambda: _share_status().get("dialogs"), 20, "export_failed", "Motion did not show the export window")
+        if save_only:
+            call("shareAction", titles=["Save only", *_translations(FLEXO_STRINGS, "FFShareDoNothing")])
         call("dialogPress", button="default")
-        _wait(lambda: any(d["kind"] == "sheet" for d in status().get("dialogs", [])), 20,
+        _wait(lambda: any(d["kind"] == "sheet" for d in _share_status().get("dialogs", [])), 20,
               "export_failed", "Motion did not show the save panel")
         call("dialogSet", value=name)
         call("dialogPress", button="default")
-        _wait(lambda: not status().get("dialogs"), 20, "export_failed", "The save panel did not close")
-    except AppError:
-        for _ in range(3):  # save panel, then the export window
-            if not status().get("dialogs"):
-                break
-            try:
-                call("dialogPress", button="cancel")
-            except AppError:
-                break
-            time.sleep(0.5)
+        _wait(lambda: not _share_status().get("dialogs"), 20, "export_failed", "The save panel did not close")
+    except AppError as error:
+        if error.code not in {"motion_quit", "not_running"}:
+            for _ in range(3):  # save panel, then the export window
+                try:
+                    if not status().get("dialogs"):
+                        break
+                    call("dialogPress", button="cancel")
+                except AppError:
+                    break
+                time.sleep(0.5)
         raise
     folder = _share_folder()
     if folder is None:
@@ -442,7 +510,9 @@ def export(output, path=None, destination=None, frame=None, timeout=900, overwri
         current = (found[0], _size(found[0])) if len(found) == 1 else None
         stable = current is not None and current == previous and current[1][1] > 0 and not _is_writing(found[0])
         previous = current
-        return current[0] if stable else None
+        if stable:
+            return current[0]
+        _share_status()
 
     rendered = _wait(finished, timeout, "export_timeout", f"Rendering did not finish; look for {name} in {folder}", 0.15)
     target = output if output.suffix.lower() == rendered.suffix.lower() else output.with_name(output.name + rendered.suffix)

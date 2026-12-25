@@ -12,7 +12,7 @@ import stat
 import tempfile
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
@@ -131,6 +131,109 @@ def _install_new(stage, destination):
     except OSError:
         with suppress(OSError):
             os.unlink(destination)
+        raise
+
+
+def _has_import(ops):
+    return isinstance(ops, (list, tuple)) and any(isinstance(op, dict) and op.get('op') == 'import' for op in ops)
+
+
+@contextmanager
+def _media_lock(media):
+    # Documents in the same folder can reuse one another's imports.
+    fd = os.open(media.resolve().parent, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _same_media(source, other):
+    with source.open('rb') as a, other.open('rb') as b:
+        left, right = os.fstat(a.fileno()), os.fstat(b.fileno())
+        if os.path.samestat(left, right):
+            return True
+        if left.st_size != right.st_size:
+            return False
+        while block := a.read(256 * 1024):
+            if block != b.read(256 * 1024):
+                return False
+        return not b.read(1)
+
+
+def _stage_media(source, stage):
+    if _clonefile is not None:
+        try:
+            _clone(source, stage)
+        except OSError as exc:
+            if exc.errno not in _NO_CLONE:
+                raise
+        else:
+            return
+    shutil.copyfile(source, stage)
+
+
+@contextmanager
+def _media_imports(media, dry_run=False):
+    media = media.resolve()
+    created = {}
+    planned = {}
+    directory = None
+
+    def copy_media(source):
+        nonlocal directory
+        resolved = source.resolve()
+        if resolved.is_relative_to(media):
+            return 'Media/' + resolved.relative_to(media).as_posix()
+        with ExitStack() as temps:
+            stage = None
+            number = 1
+            while True:
+                name = source.name if number == 1 else f'{source.stem} {number}{source.suffix}'
+                candidate = media / name
+                relative = 'Media/' + name
+                existing = planned.get(candidate, candidate)
+                if os.path.lexists(existing):
+                    if existing.is_file() and _same_media(source, existing):
+                        return relative
+                    number += 1
+                    continue
+                if dry_run:
+                    planned[candidate] = source
+                    return relative
+                if stage is None:
+                    try:
+                        media.mkdir()
+                    except FileExistsError:
+                        if not media.is_dir():
+                            raise MotionError(f'Not a Media folder: {media}')
+                    else:
+                        directory = media.stat()
+                    temporary = temps.enter_context(tempfile.TemporaryDirectory(dir=media, prefix='.motionkit-'))
+                    stage = Path(temporary) / 'media'
+                    _stage_media(source, stage)
+                    with stage.open('rb') as handle:
+                        os.fsync(handle.fileno())
+                        staged = os.fstat(handle.fileno())
+                try:
+                    _install_new(stage, candidate)
+                except FileExistsError:
+                    continue
+                created[candidate] = staged
+                return relative
+
+    try:
+        yield copy_media
+    except BaseException:
+        for file, staged in created.items():
+            with suppress(OSError):
+                if os.path.samestat(staged, file.lstat()):
+                    file.unlink()
+        if directory is not None:
+            with suppress(OSError):
+                if os.path.samestat(directory, media.lstat()):
+                    media.rmdir()
         raise
 
 
@@ -341,13 +444,17 @@ def _result(path, state, **extra):
 
 def edit(path, ops, dry_run=False, confirm=None) -> dict:
     path = _path(path)
-    with _lock, (nullcontext(_home(path)) if dry_run else _locked(path)) as directory:
+    media = path.parent / 'Media'
+    importing = _has_import(ops)
+    with (_lock, _media_lock(media) if importing and not dry_run else nullcontext(),
+          (nullcontext(_home(path)) if dry_run else _locked(path)) as directory,
+          (_media_imports(media, dry_run) if importing else nullcontext()) as copy_media):
         entry = _cached(path)
         actual = entry.digest
         state = _state(directory, entry)
         outside = _outside(state, actual)
         doc = entry.document(path)
-        results = doc.apply(ops, load=lambda source: _donor(source, path))
+        results = doc.apply(ops, load=lambda source: _donor(source, path), copy_media=copy_media)
         change = doc.change
         try:
             revised = doc.to_bytes()
@@ -505,47 +612,51 @@ def _create(source, destination, ops):
     data, st = entry.data, entry.st
     src = entry.document(source)
     media = [path for path in media_urls(src._root) if not path.is_absolute() and path.parts[:1] == ('Media',)]
-    shared_media = source.parent == destination.parent
+    transfer = bool(media) and source.parent != destination.parent
+    importing = _has_import(ops)
     destination_media = destination.parent / 'Media'
-    if media and not shared_media and os.path.lexists(destination_media):
-        raise MotionError(f'Destination Media exists: {destination_media}')
-    with tempfile.TemporaryDirectory(dir=destination.parent, prefix='.motionkit-create-') as temp:
+    with (_media_lock(destination_media) if transfer or importing else nullcontext(),
+          tempfile.TemporaryDirectory(dir=destination.parent, prefix='.motionkit-create-') as temp):
         stage = Path(temp) / destination.name
         stage_media = stage.parent / 'Media'
-        if media:
-            if shared_media:
-                stage_media.symlink_to(source.parent / 'Media', target_is_directory=True)
-            else:
-                shutil.copytree(source.parent / 'Media', stage_media, symlinks=True)
-            if any(not (stage.parent / link).is_file() for link in media):
-                raise MotionError('The source Media folder is missing referenced files')
-        doc = Document._read(data, stage)
-        results = doc.apply(ops, load=_donor)
-        _atomic(stage, doc.to_bytes(), stat.S_IMODE(st.st_mode))
-        if media and not shared_media:
-            destination_media.mkdir()
-        staged = stage.stat()
-        try:
-            _install_new(stage, destination)
-        except OSError:
-            if media and not shared_media:
-                with suppress(OSError):
-                    destination_media.rmdir()
-            raise
-        if media and not shared_media:
+        if transfer:
+            if os.path.lexists(destination_media):
+                raise MotionError(f'Destination Media exists: {destination_media}')
+            shutil.copytree(source.parent / 'Media', stage_media, symlinks=True)
+        elif media or importing or destination_media.is_dir():
+            stage_media.symlink_to(destination_media, target_is_directory=True)
+        if any(not (stage.parent / link).is_file() for link in media):
+            raise MotionError('The source Media folder is missing referenced files')
+
+        target = stage_media if transfer else destination_media
+        with (_media_imports(target) if importing else nullcontext()) as copy_media:
+            doc = Document._read(data, stage)
+            results = doc.apply(ops, load=_donor, copy_media=copy_media)
+            _atomic(stage, doc.to_bytes(), stat.S_IMODE(st.st_mode))
+            staged = stage.stat()
+            reserved = installed = False
             try:
-                os.replace(stage_media, destination_media)
-            except OSError:
-                if os.path.samestat(staged, destination.stat()):
-                    destination.unlink()
-                with suppress(OSError):
-                    destination_media.rmdir()
+                if transfer:
+                    destination_media.mkdir()
+                    reserved = True
+                _install_new(stage, destination)
+                installed = True
+                # The path may carry the history of an earlier, deleted document.
+                _cache.pop(destination, None)
+                with _locked(destination) as directory:
+                    (directory / 'state.json').unlink(missing_ok=True)
+                    for snapshot in directory.glob('*.snapshot'):
+                        snapshot.unlink()
+                    _scanned.add(directory)
+                if transfer:
+                    os.replace(stage_media, destination_media)
+            except BaseException:
+                if installed:
+                    with suppress(OSError):
+                        if os.path.samestat(staged, destination.lstat()):
+                            destination.unlink()
+                if reserved:
+                    with suppress(OSError):
+                        destination_media.rmdir()
                 raise
-        # The path may carry the history of an earlier, deleted document.
-        _cache.pop(destination, None)
-        with _locked(destination) as directory:
-            (directory / 'state.json').unlink(missing_ok=True)
-            for snapshot in directory.glob('*.snapshot'):
-                snapshot.unlink()
-            _scanned.add(directory)
     return {'path': str(destination), 'results': results, 'undoDepth': 0, 'redoDepth': 0}

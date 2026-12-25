@@ -244,6 +244,33 @@ func pressDialog() throws -> Any {
     return ["pressed": title]
 }
 
+/// Chooses what Motion does with this export when it is done. The share destination keeps its own setting.
+func setShareAction() throws -> Any {
+    let motion = try Motion(), window = try dialog(motion), titles = options["titles"] as? [String] ?? []
+    // The tabs are Info, Settings and Render in every language.
+    let tabs = descendants(window, depth: 3) { string($0, "AXRole") == "AXRadioButton" }
+    guard tabs.count > 1 else { throw Failure(code: "no_field", message: "The export window has no settings") }
+    try press(tabs[1])
+    guard let popup = wait(3, { descendants(window, depth: 4) { string($0, "AXRole") == "AXPopUpButton" }.last }) else {
+        throw Failure(code: "no_field", message: "The export window has no action to choose")
+    }
+    if titles.contains(string(popup, "AXValue")) { return ["changed": false] }
+    try press(popup)
+    guard let item = wait(3, { descendant(popup, depth: 3) {
+        string($0, "AXRole") == "AXMenuItem" && titles.contains(string($0, "AXTitle"))
+    } }) else {
+        if let menu = descendant(popup, depth: 2, where: { string($0, "AXRole") == "AXMenu" }) {
+            AXUIElementPerformAction(menu, "AXCancel" as CFString)
+        }
+        throw Failure(code: "no_field", message: "The export window cannot save without opening the file")
+    }
+    try press(item)
+    guard wait(3, { titles.contains(string(popup, "AXValue")) ? true : nil }) != nil else {
+        throw Failure(code: "ax_error", message: "The export action did not change")
+    }
+    return ["changed": true]
+}
+
 func setDialogField() throws -> Any {
     let target = try dialog(try Motion())
     let fields = descendants(target, depth: 6) { string($0, "AXRole") == "AXTextField" }
@@ -397,7 +424,8 @@ func windowInfo() throws -> Any {
     guard let number = match?[kCGWindowNumber as String] as? Int else {
         throw Failure(code: "no_window", message: "Window \(title) is not on screen")
     }
-    return ["number": number, "title": title, "width": size.width, "height": size.height]
+    return ["number": number, "title": title, "width": size.width, "height": size.height,
+            "canCapture": CGPreflightScreenCaptureAccess()]
 }
 
 /// Labels and values shown in the inspector or HUD of the selection.

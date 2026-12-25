@@ -1,6 +1,7 @@
 """Native parameter paths and frequently omitted Motion channels."""
 
 from math import degrees, isfinite, radians
+from typing import NamedTuple
 from xml.etree.ElementTree import Element
 
 from .xmlio import MotionError, insert, remove, touch
@@ -19,11 +20,18 @@ ORDER = {
 }
 
 
+class ChannelSpec(NamedTuple):
+    name: str
+    flags: str | None
+    default: str | None
+    group: bool
+
+
 def _catalog(prefix, rows):
     for row in rows:
         ident, name, *meta = row
         flags, default = meta or (GROUP, None)
-        CATALOG[prefix + (str(ident),)] = (name, flags, default)
+        CATALOG[prefix + (str(ident),)] = ChannelSpec(name, flags, default, default is None)
 
 
 # Modes in the bundled templates; filter-local IDs do not use this catalog.
@@ -133,11 +141,10 @@ def channel(elem, ident):
     return elem.find(f'parameter[@id="{ident}"]') if elem is not None else None
 
 
-def new_channel(elem, ident, spec, order):
-    name, flags, default = spec
-    attrs = {'name': name, 'id': ident, 'flags': flags}
-    if default is not None:
-        attrs['default'] = default
+def new_channel(elem, ident, spec, order, flags=None):
+    attrs = {'name': spec[0], 'id': ident, 'flags': flags if flags is not None else spec[1]}
+    if spec[2] is not None:
+        attrs['default'] = spec[2]
     ranks = {key: i for i, key in enumerate(order)}
     rank = ranks.get(ident, len(ranks))
     index = len(elem)
@@ -152,11 +159,14 @@ def has_catalog(owner, node_type):
     return owner.tag in ('scenenode', 'layer', 'group', 'mask') and node_type not in ('project', 'widget', 'rig')
 
 
-def resolve(owner, param, use_catalog, *, create=False):
+def resolve(owner, param, use_catalog, *, create=False, template=None, load_template=None, version=None):
     path, units = alias(param)
-    if not use_catalog and path != param and any(c.get('name', '').casefold() == param.casefold()
-                                                 for c in channels(owner)):
-        path, units = param, None
+    if not use_catalog and path != param:
+        native = owner
+        for ident in path.split('/'):
+            native = channel(native, ident)
+        if native is None or any(c.get('name', '').casefold() == param.casefold() for c in channels(owner)):
+            path, units = param, None
     parts = path.removeprefix('./').split('/')
     if not all(parts):
         raise MotionError(f'Invalid parameter path: {param}')
@@ -164,25 +174,53 @@ def resolve(owner, param, use_catalog, *, create=False):
     ids, names = (), []
     for part in parts:
         found = channels(elem)
+        key = part.casefold()
         options = _CATALOG_CHILDREN.get(ids, {}) if use_catalog else {}
-        ident = part if part in options else next((i for i, s in options.items()
-                                                    if s[0].casefold() == part.casefold()), None)
+        ident = part if part in options else next((i for i, s in options.items() if s.name.casefold() == key), None)
         matches = ([c for c in found if c.get('id') == part] or
-                   [c for c in found if c.get('name', '').casefold() == part.casefold()] or
+                   [c for c in found if c.get('name', '').casefold() == key] or
                    [c for c in found if c.get('id') == ident])
+        from_template = False
+        if not matches and ident is None:
+            if load_template is not None:
+                template = load_template(owner)
+                load_template = None
+            if template is not None:
+                candidates = template.match(ids, part)
+                if len(candidates) > 1:
+                    raise MotionError(f'Ambiguous parameter {param}: IDs {", ".join(candidates)}')
+                if candidates:
+                    ident = candidates[0]
+                    matches = [c for c in found if c.get('id') == ident]
+                    from_template = True
+            if ident is None:
+                available = dict.fromkeys(
+                    [c.get('name') for c in found] + [s.name for s in options.values()] +
+                    ([s.name for s in template.options(ids).values()] if template is not None else []))
+                examples = [name for name in available if name][:5]
+                hint = f' (available here: {", ".join(examples)})' if examples else ''
+                raise MotionError(f'Unknown parameter: {param}{hint}')
         if len(matches) > 1:
             raise MotionError(f'Ambiguous parameter {param}: IDs {", ".join(c.get("id", "?") for c in matches)}')
         if matches:
             elem = matches[0]
             ident = elem.get('id')
             spec = options.get(ident)
+            if spec is None and template is not None:
+                spec = template.options(ids).get(ident)
             name = elem.get('name') or ident
         else:
-            if ident is None:
-                raise MotionError(f'Unknown parameter: {param}')
-            spec = options[ident]
-            name = spec[0]
-            elem = new_channel(elem, ident, spec, ORDER.get(ids, '1 2 3 4').split()) if create else None
+            spec = template.options(ids)[ident] if from_template else options[ident]
+            name = spec.name
+            if not create:
+                elem = None
+            elif from_template:
+                flags = template.flags(ids, ident, elem, version)
+                if flags is None:
+                    raise MotionError(f'Conflicting template flags for parameter: {param}')
+                elem = new_channel(elem, ident, spec, template.options(ids), flags)
+            else:
+                elem = new_channel(elem, ident, spec, ORDER.get(ids, '1 2 3 4').split())
         ids += (ident,)
         names.append(name)
     return elem, ids, names, spec, units
@@ -204,7 +242,7 @@ def current(elem, spec):
 
 
 def writable(elem, spec):
-    if channels(elem) or spec and spec[2] is None or elem.find('text') is not None or elem.find('font') is not None:
+    if channels(elem) or spec and spec.group or elem.find('text') is not None or elem.find('font') is not None:
         raise MotionError('Expected a writable scalar parameter')
 
 
@@ -219,22 +257,26 @@ def write_scalar(elem, value):
     elem.set('value', value)
 
 
-def describe(parent, prefix, names, depth, catalog):
+def describe(parent, prefix, names, depth, catalog, template=None):
     entries = [(c.get('id'), c) for c in channels(parent)]
     options = _CATALOG_CHILDREN.get(prefix, {}) if catalog else {}
+    if template is not None:
+        options = options | template.options(prefix)
     existing = {ident for ident, _ in entries}
     entries.extend((ident, None) for ident in options if ident not in existing)
-    return [describe_one(elem, prefix + (ident,), names, depth, catalog) for ident, elem in entries]
+    return [describe_one(elem, prefix + (ident,), names, depth, catalog, template) for ident, elem in entries]
 
 
-def describe_one(elem, ids, parents, depth, catalog):
+def describe_one(elem, ids, parents, depth, catalog, template=None):
     spec = CATALOG.get(ids) if catalog else None
-    name = (elem.get('name') or ids[-1]) if elem is not None else spec[0]
+    if spec is None and template is not None:
+        spec = template.options(ids[:-1]).get(ids[-1])
+    name = (elem.get('name') or ids[-1]) if elem is not None else spec.name
     names = (*parents, name)
     result = {'path': '/'.join(names), 'ids': '/'.join(ids), 'name': name}
-    if children := (channels(elem) or catalog and _CATALOG_CHILDREN.get(ids)):
+    if channels(elem) or spec and spec.group:
         if depth > 1:
-            result['children'] = describe(elem, ids, names, depth - 1, catalog)
+            result['children'] = describe(elem, ids, names, depth - 1, catalog, template)
     elif elem is not None and (keys := elem.findall('curve/keypoint')):
         result['keyframes'] = len(keys)
     elif elem is not None and (elem.get('value') is not None or len(elem)):

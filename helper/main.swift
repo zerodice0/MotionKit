@@ -15,7 +15,8 @@ let commands: [String: () throws -> Any] = [
     "status": status, "launch": launch, "open": openDocument, "menu": listMenu, "menuPress": pressMenu,
     "dialogPress": pressDialog, "dialogSet": setDialogField, "layers": listLayers, "select": selectLayer,
     "playhead": playhead, "window": windowInfo, "inspector": inspector,
-    "document": documentState, "reload": reloadDocument,
+    "document": documentState, "reload": reloadDocument, "sheet": sheet, "shareAction": setShareAction,
+    "probe": probeMedia,
 ]
 
 func dispatch(_ name: String, _ arguments: [String: Any]) {

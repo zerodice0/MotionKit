@@ -7,6 +7,7 @@ from xml.etree.ElementTree import Element
 from .curves import (MISSING, bool_value, clear_curve, cmtime, edit_curve, fields, get_scalar,
                      key_specs, optional_time, ratio, read_time, timeline_value)
 from .graph import Graph, objects, plugin
+from .media import import_media
 from .params import (VECTORS, describe, describe_one, has_catalog, input_value, integer, number,
                      resolve, scalar, vector, writable, write_scalar)
 from .text import edit_style, edit_text, text_value
@@ -27,6 +28,7 @@ _OPS = {
     'delete': ('node', 'force'),
     'move': ('node', 'parent index'),
     'copyFrom': ('source node parent', 'index name'),
+    'import': ('file parent', 'index name'),
     'project': ('', 'width height durationFrames background'),
     'publish': ('node param name', ''),
     'unpublish': ('node param', ''),
@@ -128,14 +130,22 @@ class Document:
         integer(depth, 'depth')
         if depth == 0:
             return []
+        defaults = self._template_params(owner)
         if path is None or path == './':
-            return describe(owner, (), (), depth, catalog)
-        elem, ids, names, _, _ = resolve(owner, path, catalog)
-        children = describe(elem, ids, names, depth, catalog)
-        return children or [describe_one(elem, ids, names[:-1], depth, catalog)]
+            return describe(owner, (), (), depth, catalog, defaults)
+        elem, ids, names, _, _ = resolve(owner, path, catalog, template=defaults)
+        children = describe(elem, ids, names, depth, catalog, defaults)
+        return children or [describe_one(elem, ids, names[:-1], depth, catalog, defaults)]
+
+    def _template_params(self, node):
+        from .donors import parameter_defaults
+
+        factory = self._graph.factory_ids.get(node.get('factoryID'))
+        return parameter_defaults(node, factory.get('uuid', '').casefold() if factory is not None else None)
 
     def _channel(self, node, param, create=False):
-        return resolve(node, param, has_catalog(node, self._graph.node_type(node)), create=create)
+        return resolve(node, param, has_catalog(node, self._graph.node_type(node)), create=create,
+                       load_template=self._template_params, version=self._root.get('version'))
 
     def get(self, node, param) -> dict:
         owner = self._graph.resolve(node)
@@ -171,7 +181,7 @@ class Document:
         result['keyframes'] = points
         return result
 
-    def apply(self, ops, load=None) -> list[dict]:
+    def apply(self, ops, load=None, copy_media=None) -> list[dict]:
         if not isinstance(ops, (list, tuple)):
             raise MotionError('ops must be a list')
         if not ops:
@@ -188,7 +198,7 @@ class Document:
                             raise MotionError(f'Unknown op: {kind!r}')
                         required, optional = _OPS[kind]
                         fields(op, ('op', *required.split()), optional.split())
-                        results.append(self._apply(kind, op, load))
+                        results.append(self._apply(kind, op, load, copy_media))
                     except (MotionError, OSError, OverflowError, TypeError) as exc:
                         raise MotionError(f'op {i}: {exc}') from exc
                 # IDs freed by an op must not be handed out again within the same list.
@@ -209,19 +219,21 @@ class Document:
         self._source.changed(change)
         self._bytes = data
 
-    def _apply(self, kind, op, load):
+    def _apply(self, kind, op, load, copy_media):
         result = {'op': kind}
         if kind == 'project':
             self._edit_project(op)
             return result
         graph = self._graph
-        if kind == 'copyFrom':
-            donor = (Document.load if load is None else load)(op['source'])
+        if kind in ('copyFrom', 'import'):
             parent = self._scene if op['parent'] is None else graph.resolve(op['parent'])
             if 'index' in op:
                 integer(op['index'], 'index')
-            if 'name' in op:
-                xml_string(op['name'], 'name')
+            if kind == 'import':
+                if copy_media is None:
+                    raise MotionError('Import requires a document file transaction')
+                return {**result, **import_media(graph, parent, op, copy_media, self._fd, self._frames)}
+            donor = (Document.load if load is None else load)(op['source'])
             result['id'] = graph.clone(donor._graph.resolve(op['node']), parent, op.get('index'), op.get('name'),
                                        source=donor._graph, destination=self.path)
             return result

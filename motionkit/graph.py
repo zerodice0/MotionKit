@@ -10,6 +10,9 @@ from urllib.parse import unquote, urlsplit
 from .params import integer
 from .xmlio import MotionError, insert, remove, touch, xml_string
 
+_IMAGE_FACTORY = '66fc0d6af6a911d6a7a7000393670732'
+_MIN_OBJECT_ID = 10000
+
 
 NODE_TAGS = frozenset('scenenode layer group footage clip audio audioTrack mask filter behavior'.split())
 _ID_TAGS = NODE_TAGS | {'style', 'paragraphStyle', 'material', 'dynamicParameter'}
@@ -17,7 +20,7 @@ FACTORY_TYPES = {
     '7d468273c013498e9806a0d7bc32fddf': 'project',
     'babfc7777f4711d7aaa7000393833f6a': 'text',
     '712462a4323911d78f8400039389b702': 'shape',
-    '66fc0d6af6a911d6a7a7000393670732': 'image',
+    _IMAGE_FACTORY: 'image',
     '65cb4dc9d4504fa281921f5f751fba06': 'widget',
     'e35c74f01d5042f6b468eb530169bfb7': 'widget',
     '402246385249454b90e08b2ee1b6bf06': 'rig',
@@ -72,6 +75,10 @@ def _ref_flags(elem):
     return _numeric(raw) and int(raw) & (1 << 36)
 
 
+def _media_ref(elem, parent):
+    return elem.get('id') == '300' and parent is not None and parent.tag == 'parameter' and parent.get('id') == '324'
+
+
 def _ref_candidate(elem, parent):
     if elem.tag in _REF_ATTRIBUTES or elem.tag in _REF_TEXT:
         return True
@@ -79,6 +86,7 @@ def _ref_candidate(elem, parent):
         return False
     name, ident = elem.get('name', '').casefold(), elem.get('id')
     return (name in _PARAM_REFS or name in _REF_OR_SELECTOR or name == 'media' and ident == '104'
+            or _media_ref(elem, parent)
             or parent is not None and parent.tag == 'behavior' and (name in {'widget', 'object'}
                                                                     or ident in {'199', '200', '201'})
             or _ref_flags(elem))
@@ -97,7 +105,7 @@ def _parameter_ref(elem, parent, known, factories):
             return True
     if name in _PARAM_REFS or parent is not None and parent.tag == 'behavior' and name in {'widget', 'object'}:
         return True
-    if name == 'media' and ident == '104':
+    if name == 'media' and ident == '104' or _media_ref(elem, parent):
         return True
     # FxPlug uses the high bit on some numeric controls as well as references.
     return (name in _REF_OR_SELECTOR and value in known
@@ -156,7 +164,7 @@ class Graph:
         self.factory_ids = {f.get('id'): f for f in root.findall('factory')}
         self.factory_uuids = {f.get('uuid', '').casefold(): f for f in self.factory_ids.values()}
         self.next_factory = max((int(i) for i in self.factory_ids if _numeric(i)), default=0) + 1
-        self.next_id = 1
+        self.next_id = _MIN_OBJECT_ID
         self._counts = {}
         self._heap = []
         self._heap_ids = set()
@@ -187,7 +195,7 @@ class Graph:
     def _finish(self):
         while self._heap and -self._heap[0] not in self._counts:
             self._heap_ids.remove(-heappop(self._heap))
-        self.next_id = 1 - self._heap[0] if self._heap else 1
+        self.next_id = max(_MIN_OBJECT_ID, 1 - self._heap[0]) if self._heap else _MIN_OBJECT_ID
 
     def _register(self, root, parent):
         if parent is self.root and root.tag == 'factory':
@@ -263,6 +271,9 @@ class Graph:
         if not matches:
             raise MotionError(f'Unknown node: {selector}')
         if len(matches) > 1:
+            # Motion gives a layer the name of its source clip.
+            matches = {e for e in matches if e.tag != 'clip'} or matches
+        if len(matches) > 1:
             ids = sorted(e.get('id') for e in matches)
             raise MotionError(f'Ambiguous node {selector}: candidate IDs {", ".join(ids)}')
         return next(iter(matches))
@@ -319,6 +330,15 @@ class Graph:
         self.next_id += 1
         return ident
 
+    def _add_factory(self, factory):
+        ident = str(self.next_factory)
+        factory.set('id', ident)
+        index = next((len(self.root) - i for i, e in enumerate(reversed(self.root)) if e.tag == 'factory'), None)
+        if index is None:
+            index = next((i for i, e in enumerate(self.root) if e.tag != 'displayversion'), len(self.root))
+        insert(self.root, index, factory)
+        return ident
+
     def _factory(self, source, ident):
         origin = source.factory_ids.get(ident)
         if origin is None or not origin.get('uuid'):
@@ -328,11 +348,7 @@ class Graph:
         if factory is None:
             factory = copy.deepcopy(origin)
             _strip_layout(factory)
-            factory.set('id', str(self.next_factory))
-            index = next((len(self.root) - i for i, e in enumerate(reversed(self.root)) if e.tag == 'factory'), None)
-            if index is None:
-                index = next((i for i, e in enumerate(self.root) if e.tag != 'displayversion'), len(self.root))
-            insert(self.root, index, factory)
+            return self._add_factory(factory)
         return factory.get('id')
 
     def clone(self, elem, parent, index, name, source=None, destination=None):

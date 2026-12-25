@@ -144,7 +144,10 @@ def edit_curve(elem, spec, units, keys, replace, fd):
         raise MotionError('Only native scalar curves can be edited')
     if curve is None:
         first_value = scalar(input_value(keys[min(keys)][0], units))
-        attrs = {'type': '1', 'default': default or '0', 'value': current(elem, spec) or first_value}
+        attrs = {'type': '1'}
+        if default is not None or spec is None:
+            attrs['default'] = default or '0'
+        attrs['value'] = current(elem, spec) or first_value
         curve = insert(elem, len(elem), Element('curve', attrs))
     if 'value' in elem.attrib:
         touch(elem)
