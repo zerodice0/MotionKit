@@ -6,11 +6,13 @@ from collections import defaultdict
 from heapq import heappop, heappush
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+from xml.etree.ElementTree import Element
 
 from .params import integer
 from .xmlio import MotionError, insert, remove, touch, xml_string
 
 _IMAGE_FACTORY = '66fc0d6af6a911d6a7a7000393670732'
+_OUTPUT_FACTORY = '6b337e9c21aa11d7a08700039375d2ba'
 _MIN_OBJECT_ID = 10000
 
 
@@ -271,8 +273,8 @@ class Graph:
         if not matches:
             raise MotionError(f'Unknown node: {selector}')
         if len(matches) > 1:
-            # Motion gives a layer the name of its source clip.
-            matches = {e for e in matches if e.tag != 'clip'} or matches
+            # Motion gives a layer and its sound the name of their source clip.
+            matches = {e for e in matches if e.tag not in ('clip', 'audioTrack')} or matches
         if len(matches) > 1:
             ids = sorted(e.get('id') for e in matches)
             raise MotionError(f'Ambiguous node {selector}: candidate IDs {", ".join(ids)}')
@@ -363,6 +365,10 @@ class Graph:
                 if not candidate.is_file():
                     raise MotionError(f'Donor media is unavailable: {media}')
         clone = copy.deepcopy(elem)
+        # The copy must not claim the sound of the original; `duplicate` gives it one of its own.
+        for sub in list(clone.iter()):
+            if (link := sub.find('linkedobjects')) is not None:
+                sub.remove(link)
         remap, dynamic = {}, {}
         for sub in clone.iter():
             ident = sub.get('id')
@@ -413,6 +419,33 @@ class Graph:
         insert(parent, self._slot(parent, clone, index), clone)
         return clone.get('id')
 
+    def duplicate(self, elem, name):
+        ident = self.clone(elem, self.parents[elem], None, name)
+        copied = next(e for e in self.ids[ident] if e.tag == elem.tag)
+        pairs = zip([e for e in elem.iter() if e.tag in NODE_TAGS], [e for e in copied.iter() if e.tag in NODE_TAGS])
+        for old, new in list(pairs):
+            if old.find('linkedobjects') is None:
+                continue
+            for track in self.linked_tracks(old):
+                sound = self.clone(track, self.parents[track], None, new.get('name'))
+                new_track = next(e for e in self.ids[sound] if e.tag == 'audioTrack')
+                for node, target in ((new, sound), (new_track, new.get('id'))):
+                    link = Element('linkedobjects')
+                    link.text = target
+                    index = next((i for i, c in enumerate(node) if c.tag in ('timing', 'foldFlags', 'baseFlags', 'parameter')),
+                                 len(node))
+                    insert(node, index, link)
+        self.count_tracks()
+        return ident
+
+    def count_tracks(self):
+        count = self.scene.find('audioTracks')
+        if count is not None:
+            total = str(sum(e.tag == 'audioTrack' for e in self.scene.iterfind('audio/*')))
+            if count.text != total:
+                touch(count)
+                count.text = total
+
     def _order(self, elem):
         path = []
         while (parent := self.parents[elem]) is not None:
@@ -420,14 +453,27 @@ class Graph:
             elem = parent
         return tuple(reversed(path))
 
+    def linked_tracks(self, elem):
+        """Sound tracks that belong to `elem` or to layers inside it."""
+        idents = {ident for link in elem.iter('linkedobjects') for ident in (link.text or '').split()}
+        return [e for ident in sorted(idents) for e in self.ids.get(ident, ()) if e.tag == 'audioTrack']
+
     def delete(self, elem, force):
         self._movable(elem)
+        tracks = [track for track in self.linked_tracks(elem) if track is not elem]
+        self._delete(elem, force)
+        for track in tracks:
+            if track in self.parents:
+                self._delete(track, force)
+        self.count_tracks()
+
+    def _delete(self, elem, force):
         subtree = set(elem.iter())
         ids = {e.get('id') for e in subtree if e.tag in _ID_TAGS}
         refs = [(p, e, attr, values) for candidate in self._ref_elements if candidate not in subtree
                 for p, e, attr, values in _references(self.parents[candidate], candidate, self.ids, self.factory_ids)
                 if not ids.isdisjoint(values)]
-        blocking = {v for _, e, _, values in refs if e.tag not in _UI_REFS | {'target'}
+        blocking = {v for _, e, _, values in refs if e.tag not in _UI_REFS | {'target', 'linkedobjects'}
                     for v in values if v in ids}
         if blocking and not force:
             raise MotionError(f'Node is referenced ({", ".join(sorted(blocking))}); use force to remove references')
@@ -439,6 +485,9 @@ class Graph:
                     remove(parent, ref)
             elif attr is None:
                 remaining = [v for v in values if v not in ids]
+                if ref.tag == 'linkedobjects' and not remaining:
+                    remove(parent, ref)
+                    continue
                 touch(ref)
                 ref.text = ' '.join(remaining) or '0'
             else:

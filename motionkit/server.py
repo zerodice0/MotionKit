@@ -104,7 +104,9 @@ def motion_edit(path: str, ops: list[dict], dry_run: bool = False, save_first: b
       {"op":"duplicate","node":..,"name":..}  {"op":"delete","node":..}  {"op":"move","node":..,"parent":..,"index":..}
       {"op":"copyFrom","source":file,"node":..,"parent":..}  copies a layer, filter, behavior or shape from another document
       {"op":"import","file":photo or video,"parent":layer,"name":..}  copies the file to Media/ beside the document and
-        adds it centered at full size; the result has width and height, so set scale to fit. Sound is not imported.
+        adds it centered at full size; the result has width and height, so set scale to fit.
+        The sound of a video becomes a track; the result's audio is its node, with Object/Level (1 = 100%), Pan and Mute.
+        The track follows timing, duplicate and delete of the layer. "audio":false leaves the sound out.
         index: 0 is the front (default); copyFrom without index goes behind the other layers.
       {"op":"project","width":..,"height":..,"durationFrames":..,"background":[r,g,b,a]}
       {"op":"publish","node":..,"param":..,"name":..}  {"op":"unpublish","node":..,"param":..}

@@ -5,8 +5,8 @@ from urllib.parse import quote
 from xml.etree.ElementTree import Element, SubElement
 
 from . import app
-from .curves import cmtime, time_value
-from .graph import _IMAGE_FACTORY
+from .curves import bool_value, cmtime, time_value
+from .graph import _IMAGE_FACTORY, _OUTPUT_FACTORY
 from .params import integer, number, scalar
 from .xmlio import MotionError, insert, xml_string
 
@@ -35,10 +35,12 @@ def _parameter(parent, name, ident, flags=_GROUP, default=None, value=None):
     return elem
 
 
-def _metadata(elem, out):
+def _metadata(elem, out, linked=None):
     SubElement(elem, 'flags').text = '0'
+    if linked is not None:
+        SubElement(elem, 'linkedobjects').text = linked
     SubElement(elem, 'timing', {'in': _ZERO, 'out': out, 'offset': _ZERO})
-    SubElement(elem, 'foldFlags').text = '0'
+    SubElement(elem, 'foldFlags').text = '0' if linked is None else '16384'
     SubElement(elem, 'baseFlags').text = '524304'
 
 
@@ -61,23 +63,23 @@ def _clip(ident, name, file, width, height, still, duration, rate):
     return clip
 
 
-def _retime(props, duration, fd):
+def _retime(props, duration, fd, ident='304', flags='8590066066'):
     frames = duration / fd
-    param = _parameter(props, 'Retime Value', '304', '8590066066')
+    param = _parameter(props, 'Retime Value', ident, flags)
     curve = SubElement(param, 'curve', type='1', default='1', value='1', round='0', retimingExtrapolation='1')
     SubElement(curve, 'numberOfKeypoints').text = '2'
     for time, value in ((_ZERO, '1'), (cmtime(duration), scalar(float(frames + 1)))):
         key = SubElement(curve, 'keypoint', interpolation='1', flags='0')
         SubElement(key, 'time').text = time
         SubElement(key, 'value').text = value
-    _parameter(props, 'Duration Cache', '320', _VALUE, 0, float(frames))
+    return frames
 
 
-def _image(ident, name, width, height, out):
+def _image(ident, name, width, height, out, linked=None):
     image = Element('scenenode', id=ident, name=name, version='5')
     SubElement(image, 'validTracks').text = '1'
     SubElement(image, 'aspectRatio').text = '1'
-    _metadata(image, out)
+    _metadata(image, out, linked)
     props = _parameter(image, 'Properties', '1')
     channels = _parameter(props, 'Media', '324')
     source = _parameter(channels, 'Source Media', '300', '12901744656', 0)
@@ -87,13 +89,44 @@ def _image(ident, name, width, height, out):
     return image, props, source
 
 
-def _image_factory(graph):
-    if (factory := graph.factory_uuids.get(_IMAGE_FACTORY)) is not None:
+def _factory(graph, uuid, description, version):
+    if (factory := graph.factory_uuids.get(uuid)) is not None:
         return factory.get('id')
-    factory = Element('factory', uuid=_IMAGE_FACTORY)
-    for tag, value in (('description', 'Image'), ('manufacturer', 'Apple'), ('version', '5')):
+    factory = Element('factory', uuid=uuid)
+    for tag, value in (('description', description), ('manufacturer', 'Apple'), ('version', version)):
         SubElement(factory, tag).text = value
     return graph._add_factory(factory)
+
+
+def _audio_layer(graph, out):
+    audio = graph.scene.find('audio')
+    if audio is not None:
+        return audio
+    audio = Element('audio', id=graph._new_id(), name='Audio Layer')
+    master = SubElement(audio, 'scenenode', id=graph._new_id(), name='Master', version='5',
+                        factoryID=_factory(graph, _OUTPUT_FACTORY, 'Output', '1'))
+    for elem in (master, audio):
+        _metadata(elem, out)
+        _parameter(elem, 'Properties', '1')
+        _parameter(elem, 'Object', '2')
+    insert(graph.scene, list(graph.scene).index(graph.scene.find('footage')), audio)
+    return audio
+
+
+def _audio_track(graph, ident, name, image, clip, out, duration, fd, frames):
+    track = Element('audioTrack', id=ident, name=name)
+    _metadata(track, out, image)
+    props = _parameter(track, 'Properties', '1')
+    _parameter(props, 'Media', '104', '77309476880', 0, int(clip))
+    _retime(props, duration, fd, '109', '8590065682')
+    # Motion leaves these out at their defaults, but edits need them in the file.
+    obj = _parameter(track, 'Object', '2')
+    _parameter(obj, 'Mute', '100', '12884901906', 0, 0)
+    _parameter(obj, 'Level', '102', '12893290512', 1, 1)
+    _parameter(obj, 'Pan', '103', '12884901904', 0, 0)
+    audio = _audio_layer(graph, cmtime((frames - 1) * fd))
+    insert(audio, graph._slot(audio, track, 0), track)
+    graph.count_tracks()
 
 
 def import_media(graph, parent, op, copy_media, fd, frames):
@@ -109,6 +142,7 @@ def import_media(graph, parent, op, copy_media, fd, frames):
         raise MotionError(f'Media file does not exist: {source}')
     info = probe(source)
     width, height = (integer(info.get(key), key, 1) for key in ('width', 'height'))
+    sound = bool_value(op.get('audio', True), 'audio') and info.get('hasAudio')
     still = info.get('still')
     if type(still) is not bool:
         raise MotionError('Invalid media type')
@@ -124,7 +158,8 @@ def import_media(graph, parent, op, copy_media, fd, frames):
         end = min(end, max(0, duration - fd))
     if end.denominator > _MAX_TIMESCALE:
         end = end.limit_denominator(_MAX_TIMESCALE)
-    image, props, channel = _image(graph._new_id(), name, width, height, cmtime(end))
+    track = graph._new_id() if sound else None
+    image, props, channel = _image(graph._new_id(), name, width, height, cmtime(end), track)
     # The first layer is in front; at the end a background would hide the new one.
     slot = graph._slot(parent, image, op.get('index', 0))
     file = copy_media(source)
@@ -139,12 +174,14 @@ def import_media(graph, parent, op, copy_media, fd, frames):
     insert(footage, graph._slot(footage, clip, None), clip)
     channel.set('value', clip.get('id'))
     if not still:
-        _retime(props, duration, fd)
-    image.set('factoryID', _image_factory(graph))
+        _parameter(props, 'Duration Cache', '320', _VALUE, 0, float(_retime(props, duration, fd)))
+    image.set('factoryID', _factory(graph, _IMAGE_FACTORY, 'Image', '5'))
     insert(parent, slot, image)
     result = {'id': image.get('id'), 'file': file, 'width': width, 'height': height, 'still': still}
     if not still:
         result.update(duration=float(duration), frameRate=rate)
-    if info.get('hasAudio'):
-        result['audioIgnored'] = True
+    if sound:
+        _audio_track(graph, track, name, image.get('id'), clip.get('id'), cmtime(end), duration, fd,
+                     frames)
+        result['audio'] = track
     return result

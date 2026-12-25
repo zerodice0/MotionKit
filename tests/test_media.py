@@ -152,7 +152,7 @@ class MediaTests(unittest.TestCase):
         result, = edit(self.path, [self.import_op(video)])['results']
         self.assertEqual(result, {'op': 'import', 'id': result['id'], 'file': 'Media/video.mp4', 'width': 1920,
                                   'height': 1080, 'still': False, 'duration': 2.5, 'frameRate': 24,
-                                  'audioIgnored': True})
+                                  'audio': result['audio']})
         root = ET.parse(self.path)
         image = root.find(f'.//scenenode[@id="{result["id"]}"]')
         props = image.find('parameter[@id="1"]')
@@ -167,6 +167,77 @@ class MediaTests(unittest.TestCase):
         shorter = edit(self.path, [{'op': 'project', 'durationFrames': 25}, self.import_op(video)])['results'][-1]
         image = ET.parse(self.path).find(f'.//scenenode[@id="{shorter["id"]}"]')
         self.assertEqual(read_time(image.find('timing').get('out')), Fraction(24, 25))
+
+    def video(self, **extra):
+        self.probe.return_value = _VIDEO
+        return self.import_op(self.source('inputs/video.mp4', b'video'), **extra)
+
+    def test_sound_becomes_a_track_linked_to_the_layer(self):
+        first, second = edit(self.path, [self.video(name='A'), self.video(name='B')])['results']
+        scene = ET.parse(self.path).find('scene')
+        tags = [e.tag for e in scene]
+        self.assertEqual(tags.count('audio'), 1)
+        self.assertLess(tags.index('audio'), tags.index('footage'))
+        audio = scene.find('audio')
+        self.assertEqual([e.get('name') for e in audio.findall('scenenode')], ['Master'])
+        for result in (first, second):
+            image = scene.find(f'.//scenenode[@id="{result["id"]}"]')
+            track = audio.find(f'audioTrack[@id="{result["audio"]}"]')
+            self.assertEqual(image.findtext('linkedobjects'), track.get('id'))
+            self.assertEqual(track.findtext('linkedobjects'), image.get('id'))
+            self.assertEqual(track.find('timing').attrib, image.find('timing').attrib)
+            props = track.find('parameter[@id="1"]')
+            self.assertEqual(props.find('parameter[@id="104"]').get('value'), image.find(_SOURCE).get('value'))
+            self.assertEqual([k.findtext('value') for k in props.iterfind('parameter[@id="109"]/curve/keypoint')],
+                             [k.findtext('value') for k in image.iterfind('parameter/parameter[@id="304"]/curve/keypoint')])
+        renamed = edit(self.path, [{'op': 'rename', 'node': 'A', 'name': 'C'}])['results'][0]
+        self.assertEqual(renamed['id'], first['id'])
+
+    def test_sound_follows_its_layer(self):
+        result, = edit(self.path, [self.video(name='Clip')])['results']
+        track = f'scene/audio/audioTrack[@id="{result["audio"]}"]'
+        edit(self.path, [{'op': 'timing', 'node': 'Clip', 'in': 1, 'out': 2, 'offset': 1}])
+        root = ET.parse(self.path)
+        moved = root.find(f'.//scenenode[@id="{result["id"]}"]/timing').attrib
+        self.assertEqual(read_time(moved['offset']), 1)
+        self.assertEqual(root.find(track + '/timing').attrib, moved)
+        edit(self.path, [{'op': 'timing', 'node': result['audio'], 'offset': 0}])
+        root = ET.parse(self.path)
+        self.assertEqual(read_time(root.find(f'.//scenenode[@id="{result["id"]}"]/timing').get('offset')), 1)
+        copy, = edit(self.path, [{'op': 'duplicate', 'node': 'Clip', 'name': 'Copy'}])['results']
+        root = ET.parse(self.path)
+        copied = root.find(f'.//scenenode[@id="{copy["id"]}"]').findtext('linkedobjects')
+        self.assertNotEqual(copied, result['audio'])
+        sound = root.find(f'scene/audio/audioTrack[@id="{copied}"]')
+        self.assertEqual((sound.get('name'), sound.findtext('linkedobjects')), ('Copy', copy['id']))
+        group, = edit(self.path, [{'op': 'duplicate', 'node': 'Main', 'name': 'Second'}])['results']
+        root = ET.parse(self.path)
+        tracks = root.findall('scene/audio/audioTrack')
+        owners = {e.get('id'): e.findtext('linkedobjects') for e in root.iter('scenenode') if e.find('linkedobjects') is not None}
+        self.assertEqual({t.findtext('linkedobjects'): t.get('id') for t in tracks}, owners)
+        self.assertEqual(len(tracks), 4)
+        edit(self.path, [{'op': 'delete', 'node': group['id']}, {'op': 'delete', 'node': copy['id']}])
+        self.assertEqual(len(ET.parse(self.path).findall('scene/audio/audioTrack')), 1)
+        self.assertIsNotNone(ET.parse(self.path).find(track))
+        edit(self.path, [{'op': 'delete', 'node': 'Main'}])
+        self.assertIsNone(ET.parse(self.path).find(track))
+
+    def test_sound_level_can_fade(self):
+        result, = edit(self.path, [self.video()])['results']
+        edit(self.path, [{'op': 'keyframes', 'node': result['audio'], 'param': 'Object/Level',
+                          'keys': [{'time': 0, 'value': 1}, {'time': 2, 'value': 0}]}])
+        self.assertEqual(Document.load(self.path).get(result['audio'], 'Object/Level')['keyframes'][-1]['value'], 0)
+
+    def test_sound_can_be_removed_or_left_out(self):
+        result, silent = edit(self.path, [self.video(name='Clip'), self.video(name='Silent', audio=False)])['results']
+        self.assertNotIn('audio', silent)
+        self.assertEqual(len(ET.parse(self.path).findall('scene/audio/audioTrack')), 1)
+        edit(self.path, [{'op': 'delete', 'node': result['audio']}])
+        root = ET.parse(self.path)
+        self.assertIsNone(root.find('scene/audio/audioTrack'))
+        self.assertIsNone(root.find('.//linkedobjects'))
+        with self.assertRaisesRegex(MotionError, 'audio'):
+            edit(self.path, [self.video(audio='no')])
 
     def test_create_imports_with_or_without_existing_destination_media(self):
         command = self.import_op()

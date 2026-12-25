@@ -28,7 +28,7 @@ _OPS = {
     'delete': ('node', 'force'),
     'move': ('node', 'parent index'),
     'copyFrom': ('source node parent', 'index name'),
-    'import': ('file parent', 'index name'),
+    'import': ('file parent', 'index name audio'),
     'project': ('', 'width height durationFrames background'),
     'publish': ('node param name', ''),
     'unpublish': ('node param', ''),
@@ -246,7 +246,8 @@ class Document:
         elif kind == 'style':
             edit_style(node, op, graph)
         elif kind == 'timing':
-            self._edit_timing(node, op)
+            for elem in (node, *(t for t in graph.linked_tracks(node) if node.find('linkedobjects') is not None)):
+                self._edit_timing(elem, op)
         elif kind == 'rename':
             graph.rename(node, op['name'])
         elif kind == 'enable':
@@ -254,7 +255,7 @@ class Document:
         elif kind == 'duplicate':
             if 'name' in op:
                 xml_string(op['name'], 'name')
-            result['id'] = graph.clone(node, graph.parents[node], None, op.get('name'))
+            result['id'] = graph.duplicate(node, op.get('name'))
         elif kind == 'delete':
             graph.delete(node, bool_value(op.get('force', False), 'force'))
         elif kind == 'move':
